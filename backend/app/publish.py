@@ -24,6 +24,11 @@ NEEDS_SERVER_ADDRESS = (
     "Set SWAG_UI_SERVER_ADDRESS so SWAG can reach published ports and host networking. "
     "You can also type an address and port."
 )
+# Why a port cannot be used, worded to follow "port 80".
+UNPUBLISHED = "is not published"
+NEEDS_ADDRESS = "needs SWAG_UI_SERVER_ADDRESS to be set"
+ASSIGNED_AT_START = "gets its host port when the container starts"
+LOOPBACK_ONLY = "is published only on a loopback address"
 
 
 class ContainerNotFound(LookupError):
@@ -51,19 +56,35 @@ class Reach:
     """How the container's ports can be reached for the chosen access.
 
     ``direct`` is an address that reaches every port under its own number. Without
-    it, only the published ports in ``mapped`` can be reached.
+    it, only the published ports in ``mapped`` can be reached, and ``unmapped`` says
+    why each of the others cannot.
     """
 
     known: set[int]
     why: str
     direct: str | None = None
     mapped: dict[int, tuple[str, int]] | None = None
+    unmapped: dict[int, str] | None = None
 
     def usable(self) -> list[int]:
         return sorted(self.known if self.direct else self.mapped or {})
 
     def target(self, port: int) -> tuple[str, int] | None:
         return (self.direct, port) if self.direct else (self.mapped or {}).get(port)
+
+    def why_not(self, port: int) -> str:
+        return (self.unmapped or {}).get(port, UNPUBLISHED)
+
+    def only_port(self, port: int) -> str:
+        """Say why ``port`` was the one choice, naming any others and what is wrong with them."""
+        others = sorted(self.known - {port})
+        if not others:
+            return "It is the only TCP port."
+        lead = "It is the only published TCP port"
+        if any(self.why_not(other) != UNPUBLISHED for other in others):
+            lead += " that can be used"
+        listed = ", ".join(f"port {other} {self.why_not(other)}" for other in others)
+        return f"{lead}; {listed}."
 
 
 def list_containers(client, swag_name: str) -> list[dict]:
@@ -94,7 +115,7 @@ def _inspect(client, wanted: str, swag_name: str) -> tuple[str, dict]:
     names = [item["name"] for item in list_containers(client, swag_name)]
     matches = [name for name in names if name.lower() == wanted.lower()]
     if matches:
-        name = wanted if wanted in matches else matches[0]
+        name = next((match for match in matches if match == wanted), matches[0])
         try:
             return name, client.containers.get(name).attrs
         except docker.errors.NotFound:
@@ -102,40 +123,64 @@ def _inspect(client, wanted: str, swag_name: str) -> tuple[str, dict]:
     raise ContainerNotFound(wanted, _suggestions(wanted, names))
 
 
-def _container_ports(attrs: dict) -> dict[int, list[tuple[str, int]]]:
-    """Map each of the container's TCP ports to its published (host IP, host port) pairs."""
+def _container_ports(attrs: dict) -> dict[int, list[tuple[str, int | None]]]:
+    """Map each of the container's TCP ports to its published (host IP, host port) pairs.
+
+    The host port is ``None`` when Docker will only assign it as the container starts.
+    """
     configured = attrs["HostConfig"].get("PortBindings") or {}
     live = attrs["NetworkSettings"].get("Ports") or {}
     exposed = attrs["Config"].get("ExposedPorts") or {}
+    running = attrs["State"]["Status"] in ("running", "paused")
     ports = {}
     for key in {*exposed, *configured, *live}:
         number, _, kind = key.partition("/")
         if kind != "tcp":
             continue
-        # Live values hold the ports Docker assigned; stopped containers have none.
-        ports[int(number)] = [
-            (item.get("HostIp") or "", int(item["HostPort"]))
-            for item in live.get(key) or configured.get(key) or []
-            if (item.get("HostPort") or "").isdigit() and int(item["HostPort"])
-        ]
+        # Only a running container has live ports; configured ones may not be in use.
+        found = ports[int(number)] = []
+        for item in (live if running else configured).get(key) or []:
+            host_port = item.get("HostPort") or ""
+            fixed = int(host_port) if host_port.isdigit() else 0
+            found.append((item.get("HostIp") or "", fixed or None))
     return ports
 
 
+def _is_loopback(ip: str) -> bool:
+    return ip not in ALL_INTERFACES and ipaddress.ip_address(ip).is_loopback
+
+
 def _published(
-    bindings: list[tuple[str, int]], public: bool, server_address: str | None
+    bindings: list[tuple[str, int | None]], public: bool, server_address: str | None
 ) -> tuple[str, int] | None:
     """Pick the address and host port to use for one container port, if any will do."""
     everywhere, loopback, specific = [], [], []
     for ip, port in bindings:
+        if port is None:
+            continue
         if ip in ALL_INTERFACES:
             everywhere.append((server_address if public else "127.0.0.1", port))
-        elif ipaddress.ip_address(ip).is_loopback:
+        elif _is_loopback(ip):
             loopback.append((ip, port))
         else:
             specific.append((ip, port))
     # SWAG is another container, so the server's loopback is out of its reach.
     choices = everywhere + specific if public else everywhere + loopback + specific
     return next((choice for choice in choices if choice[0]), None)
+
+
+def _why_not(
+    bindings: list[tuple[str, int | None]], public: bool, server_address: str | None
+) -> str:
+    """Explain why a port with these bindings has no usable address."""
+    if not bindings:
+        return UNPUBLISHED
+    if public and not server_address:
+        if any(ip in ALL_INTERFACES and port for ip, port in bindings):
+            return NEEDS_ADDRESS
+    if any(port is None and not (public and _is_loopback(ip)) for ip, port in bindings):
+        return ASSIGNED_AT_START
+    return LOOPBACK_ONLY
 
 
 def _shares_network(attrs: dict, client, swag_name: str) -> bool:
@@ -172,23 +217,29 @@ def _reach(
     if public and _shares_network(attrs, client, settings.swag_container_name):
         why = "SWAG shares a network with this container, so it uses the container's name."
         return Reach(known, why, direct=name), ""
-    mapped = {}
+    mapped, unmapped = {}, {}
     for port, bindings in ports.items():
         if target := _published(bindings, public, settings.server_address):
             mapped[port] = target
+        else:
+            unmapped[port] = _why_not(bindings, public, settings.server_address)
     if mapped:
         why = (
             "SWAG shares no network with this container, so it uses the published port."
             if public
             else "Tailscale runs on the server, so it uses the published port."
         )
-        return Reach(known, why, mapped=mapped), ""
-    if not public:
-        return None, ("Tailscale needs a published port. Publish one in the container's template.")
-    bound = [ip for bindings in ports.values() for ip, _ in bindings]
-    if not settings.server_address and any(ip in ALL_INTERFACES for ip in bound):
+        return Reach(known, why, mapped=mapped, unmapped=unmapped), ""
+    problems = set(unmapped.values())
+    if NEEDS_ADDRESS in problems:
         return None, NEEDS_SERVER_ADDRESS
-    if bound:
+    if ASSIGNED_AT_START in problems:
+        return None, (
+            "The host port is assigned when the container starts. Start it and check again."
+        )
+    if not public:
+        return None, "Tailscale needs a published port. Publish one in the container's template."
+    if LOOPBACK_ONLY in problems:
         return None, (
             "The port is published only on 127.0.0.1 or another loopback address, "
             "which SWAG cannot reach."
@@ -237,8 +288,11 @@ def _validated(request: PublishRequest, settings: Settings) -> str:
         raise PublishError("Port must be between 1 and 65535.")
     if request.protocol not in (None, "", "http", "https"):
         raise PublishError("Protocol must be http or https.")
+    label = request.subdomain.strip().lower()
+    if request.access == "private" and settings.tailnet:
+        label = label.removesuffix(f".{settings.tailnet.lower()}")
     try:
-        subdomain = normalise_subdomain(request.subdomain, settings.domain)
+        subdomain = normalise_subdomain(label, settings.domain)
     except ValueError as exc:
         raise PublishError(str(exc)) from exc
     if request.access == "public":
@@ -246,6 +300,17 @@ def _validated(request: PublishRequest, settings: Settings) -> str:
             raise PublishError("Set SWAG_UI_DOMAIN to publish a public service.")
         _check_name_is_free(settings, subdomain)
     return subdomain
+
+
+def _cannot_use(port: int, why: str) -> str:
+    """Explain why the port the user typed cannot be used."""
+    if why == NEEDS_ADDRESS:
+        return f"Port {port} is published on all interfaces. {NEEDS_SERVER_ADDRESS}"
+    if why == ASSIGNED_AT_START:
+        return f"Port {port} {why}. Start it and check again."
+    if why == LOOPBACK_ONLY:
+        return f"Port {port} {why}, which SWAG cannot reach."
+    return f"Port {port} {why}. Publish it in the container's template."
 
 
 def plan(request: PublishRequest, *, settings: Settings, client) -> dict:
@@ -299,13 +364,15 @@ def plan(request: PublishRequest, *, settings: Settings, client) -> dict:
         elif sample_port in usable:
             port, chosen = sample_port, "The port comes from the sample."
         elif sample_port is None and len(usable) == 1:
-            port, chosen = usable[0], "It is the only TCP port."
+            port = usable[0]
+            chosen = reach.only_port(port)
         else:
             if sample_port is not None:
-                reason = (
-                    f"The sample uses port {sample_port}, which is not published. "
-                    "Choose another port, or publish that one in the container's template."
-                )
+                problem = reach.why_not(sample_port)
+                advice = "Choose another port"
+                if problem == UNPUBLISHED:
+                    advice += ", or publish that one in the container's template"
+                reason = f"The sample uses port {sample_port}, which {problem}. {advice}."
             elif usable:
                 reason = "This container has several ports. Choose the one its web page uses."
             else:
@@ -313,10 +380,7 @@ def plan(request: PublishRequest, *, settings: Settings, client) -> dict:
             return result | {"status": "choose_port", "reason": reason}
         target = reach.target(port)
         if target is None:
-            return result | {
-                "reason": f"Port {port} is not published where it can be reached. "
-                "Publish it in the container's template."
-            }
+            return result | {"reason": _cannot_use(port, reach.why_not(port))}
         route = Route(protocol, *target)
         why = f"{reach.why} {chosen}"
 

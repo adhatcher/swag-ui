@@ -32,6 +32,9 @@ def inspect(
     live_ports: dict | None = None,
 ) -> dict:
     networks = (mode,) if networks is None else networks
+    # A running container normally has its configured ports live.
+    if live_ports is None and state == "running":
+        live_ports = bindings
     return {
         "Name": f"/{name}",
         "State": {"Status": state},
@@ -567,3 +570,99 @@ def test_manual_address_is_used_as_typed(proxy_dir: Path) -> None:
 def test_invalid_input_is_refused(proxy_dir: Path, changes: dict) -> None:
     with pytest.raises(PublishError):
         run(proxy_dir, FakeClient(shared()), **changes)
+
+
+def two_ports(first: list[dict] | None, second: list[dict] | None, **changes) -> dict:
+    bindings = {key: value for key, value in (("4000/tcp", first), ("8080/tcp", second)) if value}
+    return inspect("wikijs3", exposed=("4000/tcp", "8080/tcp"), bindings=bindings, **changes)
+
+
+@pytest.mark.parametrize("access", ["public", "private"])
+def test_only_published_port_names_the_others(proxy_dir: Path, access: str) -> None:
+    client = FakeClient(two_ports([binding("4001")], None))
+
+    result = run(proxy_dir, client, access=access)
+
+    assert result["status"] == "ready"
+    assert result["reason"].endswith(
+        "It is the only published TCP port; port 8080 is not published."
+    )
+
+
+def test_loopback_port_is_not_called_unpublished(proxy_dir: Path) -> None:
+    client = FakeClient(two_ports([binding("4001")], [binding("8081", "127.0.0.1")]))
+
+    result = run(proxy_dir, client)
+
+    assert "port 8080 is published only on a loopback address" in result["reason"]
+    assert "not published" not in result["reason"]
+
+
+def test_pasted_private_address_is_accepted(proxy_dir: Path) -> None:
+    result = run(
+        proxy_dir,
+        FakeClient(published()),
+        access="private",
+        subdomain="Wiki.Tail1234.ts.net",
+        settings={"tailnet": "TAIL1234.ts.net"},
+    )
+
+    assert result["subdomain"] == "wiki"
+
+
+@pytest.mark.parametrize("sample_port", [None, "4000"])
+def test_server_address_is_named_beside_a_specific_binding(
+    proxy_dir: Path, sample_port: str | None
+) -> None:
+    if sample_port:
+        (proxy_dir / "wikijs3.subdomain.conf.sample").write_text(sample_text(port=sample_port))
+    client = FakeClient(two_ports([binding("4001")], [binding("8081", "192.168.1.10")]))
+
+    result = run(proxy_dir, client, settings={"server_address": None})
+
+    assert "SWAG_UI_SERVER_ADDRESS" in result["reason"]
+    assert "not published" not in result["reason"]
+    assert result["ports"] == [8080]
+
+
+def test_typed_port_needing_server_address_says_so(proxy_dir: Path) -> None:
+    client = FakeClient(two_ports([binding("4001")], [binding("8081", "192.168.1.10")]))
+
+    result = run(proxy_dir, client, port=4000, settings={"server_address": None})
+
+    assert result["status"] == "unreachable"
+    assert "SWAG_UI_SERVER_ADDRESS" in result["reason"]
+    assert "not published" not in result["reason"]
+
+
+@pytest.mark.parametrize("access", ["public", "private"])
+@pytest.mark.parametrize("host_port", ["", "0", "8000-8010"])
+@pytest.mark.parametrize("port", [None, 4000])
+def test_stopped_container_without_assigned_port(
+    proxy_dir: Path, access: str, host_port: str, port: int | None
+) -> None:
+    client = FakeClient(published(port=host_port, state="exited"))
+
+    result = run(proxy_dir, client, access=access, port=port)
+
+    assert result["status"] == "unreachable"
+    assert "when the container starts" in result["reason"]
+    assert "check again" in result["reason"]
+    assert "published" not in result["reason"]
+
+
+def test_running_container_ignores_configured_bindings(proxy_dir: Path) -> None:
+    result = run(proxy_dir, FakeClient(published(live_ports={})))
+
+    assert result["status"] == "unreachable"
+    assert "no port is published" in result["reason"]
+
+
+def test_docker_is_given_its_own_name(proxy_dir: Path) -> None:
+    client = FakeClient(shared())
+    typed = "".join(["wiki", "js3"])
+
+    run(proxy_dir, client, container=typed)
+
+    assert client.requested[0] == typed
+    assert client.requested[0] is not typed
