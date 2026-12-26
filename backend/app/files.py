@@ -9,6 +9,10 @@ from pathlib import Path
 MAX_CONFIG_BYTES = 1024 * 1024
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.conf$")
 SAMPLE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.subdomain\.conf\.sample$")
+# The base_hash of a draft for a file that does not exist yet.
+NEW_FILE = ""
+# Only this kind of file can be created, because SWAG loads it.
+NEW_FILE_SUFFIX = ".subdomain.conf"
 
 
 class InvalidProxyFile(ValueError):
@@ -32,6 +36,11 @@ def proxy_path(proxy_dir: Path, name: str, pattern: re.Pattern = NAME_PATTERN) -
         if entry == name:
             return proxy_dir / entry
     raise FileNotFoundError("Proxy file not found")
+
+
+def entry_exists(proxy_dir: Path, name: str) -> bool:
+    """Report any directory entry named ``name``, even a folder or a broken symlink."""
+    return name in os.listdir(proxy_dir)
 
 
 def read_regular(path: Path, flags: int) -> str:

@@ -8,7 +8,14 @@ from dataclasses import dataclass
 from difflib import unified_diff
 from pathlib import Path
 
-from backend.app.files import MAX_CONFIG_BYTES, read_proxy, valid_name
+from backend.app.files import (
+    MAX_CONFIG_BYTES,
+    NEW_FILE,
+    NEW_FILE_SUFFIX,
+    entry_exists,
+    read_proxy,
+    valid_name,
+)
 
 
 @dataclass(frozen=True)
@@ -18,6 +25,20 @@ class Draft:
     content: str
     base_hash: str
     diff: str
+
+
+def _original(proxy_dir: Path, name: str, base_hash: str) -> str:
+    """Return the live text a draft is compared with; a new file has none."""
+    if base_hash == NEW_FILE:
+        if not name.endswith(NEW_FILE_SUFFIX):
+            raise ValueError(f"A new file's name must end in {NEW_FILE_SUFFIX}")
+        if entry_exists(proxy_dir, name):
+            raise ValueError(f"{name} already exists")
+        return ""
+    original, current_hash = read_proxy(proxy_dir, name)
+    if current_hash != base_hash:
+        raise ValueError("Proxy changed since it was opened")
+    return original
 
 
 class DraftStore:
@@ -45,9 +66,7 @@ class DraftStore:
         valid_name(name)
         if len(content.encode("utf-8")) > MAX_CONFIG_BYTES:
             raise ValueError("Draft exceeds size limit")
-        original, current_hash = read_proxy(proxy_dir, name)
-        if current_hash != base_hash:
-            raise ValueError("Proxy changed since it was opened")
+        original = _original(proxy_dir, name, base_hash)
         diff = "".join(
             unified_diff(
                 original.splitlines(keepends=True),

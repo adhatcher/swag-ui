@@ -4,6 +4,7 @@ Every Docker call targets the configured SWAG (or Tailscale) container with a fi
 command; request input never shapes a command or a filesystem path.
 """
 
+import functools
 import json
 import logging
 import os
@@ -19,7 +20,10 @@ from cryptography import x509
 
 from backend.app.files import (
     MAX_CONFIG_BYTES,
+    NEW_FILE,
+    NEW_FILE_SUFFIX,
     InvalidProxyFile,
+    entry_exists,
     proxy_path,
     read_proxy,
     valid_name,
@@ -56,13 +60,21 @@ def _exec(container, args: list[str], *, tail_limit: int | None = 3000) -> tuple
     return result.exit_code, output[-tail_limit:] if tail_limit is not None else output
 
 
+def _folder_preflight(directory: Path) -> str | None:
+    """Explain why this process cannot write in ``directory``, or return None."""
+    if not os.access(directory, os.W_OK):
+        return (
+            f"Proxy folder is not writable by this container (uid {os.geteuid()}); "
+            "check the container user"
+        )
+    return None
+
+
 def _writable_preflight(path: Path) -> str | None:
     """Explain why this process cannot safely replace ``path``, or return None."""
+    if problem := _folder_preflight(path.parent):
+        return problem
     euid = os.geteuid()
-    if not os.access(path.parent, os.W_OK):
-        return (
-            f"Proxy folder is not writable by this container (uid {euid}); check the container user"
-        )
     owner = os.stat(path, follow_symlinks=False).st_uid
     if euid != 0 and owner != euid:
         return (
@@ -70,6 +82,14 @@ def _writable_preflight(path: Path) -> str | None:
             "fix its owner before applying"
         )
     return None
+
+
+def _fsync_directory(directory: Path) -> None:
+    directory_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def _write_atomic(path: Path, content: bytes) -> None:
@@ -87,14 +107,124 @@ def _write_atomic(path: Path, content: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_name, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        _fsync_directory(path.parent)
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
+
+
+def _test_and_reload(container) -> tuple[str | None, str]:
+    """Test the configuration, then reload; return the failed step (if any) and its output."""
+    code, output = _exec(container, ["nginx", "-t"])
+    if code != 0:
+        return "test", output
+    code, output = _exec(container, ["nginx", "-s", "reload"])
+    return ("reload" if code != 0 else None), output
+
+
+def _reload_requested() -> dict:
+    return {
+        "status": "reload_requested",
+        "message": (
+            "Nginx accepted the reload signal. Verify the service before relying on the new route."
+        ),
+    }
+
+
+def _holds(path: Path, content: bytes) -> bool:
+    """Report whether ``path`` is a regular file holding exactly ``content``."""
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        return False
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read(len(content) + 1) == content
+
+
+def _remove_if_unchanged(path: Path, written: bytes) -> tuple[bool, str]:
+    """Remove a new file, but only while it holds exactly what this activation wrote.
+
+    Return whether the folder is in a known state, and what to tell the user.
+    """
+    try:
+        if not _holds(path, written):
+            return True, f"{path.name} was changed by someone else, so it was left in place."
+        os.unlink(path)
+    except FileNotFoundError:
+        return True, f"The new file {path.name} is no longer there."
+    except OSError as exc:
+        logger.error("Could not remove a new proxy file: %s", type(exc).__name__)
+        return False, f"Could not remove {path.name}; check it on the server before another apply."
+    try:
+        _fsync_directory(path.parent)
+    except OSError as exc:
+        logger.warning("Could not sync the proxy folder: %s", type(exc).__name__)
+    return True, f"The new file {path.name} was removed."
+
+
+def _create_file(path: Path, content: bytes) -> dict | None:
+    """Create ``path`` without ever overwriting; return None, or the failure to report."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        return {"status": "conflict", "message": f"{path.name} already exists"}
+    except OSError as exc:
+        logger.error("Could not create a proxy file: %s", type(exc).__name__)
+        return {
+            "status": "blocked",
+            "message": (
+                f"Could not create {path.name}; nothing was changed. "
+                "Check the free space and permissions of the proxy folder."
+            ),
+        }
+    written = 0
+    try:
+        try:
+            os.fchmod(fd, 0o644)  # the umask must not narrow it
+            while written < len(content):
+                written += os.write(fd, content[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _fsync_directory(path.parent)
+    except OSError as exc:
+        logger.error("Could not write a new proxy file: %s", type(exc).__name__)
+        known, note = _remove_if_unchanged(path, content[:written])
+        removed = known and not os.path.lexists(path)
+        return {
+            "status": "blocked" if removed else "active_state_uncertain",
+            "message": f"Could not write {path.name}. {note}",
+        }
+    return None
+
+
+def _activate_new(container, path: Path, candidate: bytes) -> dict:
+    """Create a proxy file and load it, removing it again if SWAG does not accept it."""
+    if problem := _folder_preflight(path.parent):
+        return {"status": "blocked", "message": problem}
+    if failure := _create_file(path, candidate):
+        return failure
+    remove = functools.partial(_remove_if_unchanged, path, candidate)
+    try:
+        failed, output = _test_and_reload(container)
+    except (OSError, docker.errors.DockerException) as exc:
+        logger.error("Activation failed: %s", type(exc).__name__)
+        _, note = remove()
+        return {
+            "status": "active_state_uncertain",
+            "message": f"Activation failed. {note} Inspect SWAG before another apply.",
+        }
+    if failed is None:
+        return _reload_requested()
+    known, note = remove()
+    if failed == "reload":
+        return {
+            "status": "active_state_uncertain",
+            "message": f"Reload failed. {note} Inspect SWAG before another apply.",
+        }
+    return {
+        "status": "validation_failed" if known else "active_state_uncertain",
+        "message": f"{output}\n{note}",
+    }
 
 
 def activate(
@@ -111,6 +241,12 @@ def activate(
         valid_name(name)
     except InvalidProxyFile:
         return {"status": "rejected", "message": "Only direct .conf files can be activated"}
+    is_new = base_hash == NEW_FILE
+    if is_new and not name.endswith(NEW_FILE_SUFFIX):
+        return {
+            "status": "rejected",
+            "message": f"A new file's name must end in {NEW_FILE_SUFFIX}",
+        }
     candidate = content.encode("utf-8")
     if len(candidate) > MAX_CONFIG_BYTES:
         return {"status": "rejected", "message": "Draft exceeds size limit"}
@@ -120,11 +256,18 @@ def activate(
             container = client.containers.get(swag_name)
             if _auto_reload(container) != "false":
                 return {"status": "blocked", "message": "SWAG_AUTORELOAD must be explicitly false"}
-            path = proxy_path(proxy_dir, name)
-            original, digest = read_proxy(proxy_dir, path.name)
+            if is_new:
+                exists = entry_exists(proxy_dir, name)
+            else:
+                path = proxy_path(proxy_dir, name)
+                original, digest = read_proxy(proxy_dir, path.name)
         except (docker.errors.DockerException, OSError, InvalidProxyFile) as exc:
             logger.warning("Activation preflight failed: %s", type(exc).__name__)
             return {"status": "blocked", "message": "SWAG preflight unavailable"}
+        if is_new:
+            if exists:
+                return {"status": "conflict", "message": f"{name} already exists"}
+            return _activate_new(container, proxy_dir / name, candidate)
         if digest != base_hash:
             return {"status": "conflict", "message": "Proxy changed since draft was created"}
         try:
@@ -148,12 +291,11 @@ def activate(
             return {"status": "blocked", "message": "Could not secure a backup before activation"}
         try:
             _write_atomic(path, candidate)
-            code, output = _exec(container, ["nginx", "-t"])
-            if code != 0:
+            failed, output = _test_and_reload(container)
+            if failed == "test":
                 _write_atomic(path, original.encode("utf-8"))
                 return {"status": "validation_failed", "message": output}
-            code, output = _exec(container, ["nginx", "-s", "reload"])
-            if code != 0:
+            if failed == "reload":
                 _write_atomic(path, original.encode("utf-8"))
                 return {
                     "status": "active_state_uncertain",
@@ -161,13 +303,7 @@ def activate(
                         "Reload failed; original file restored. Inspect SWAG before another apply."
                     ),
                 }
-            return {
-                "status": "reload_requested",
-                "message": (
-                    "Nginx accepted the reload signal. Verify the service before relying "
-                    "on the new route."
-                ),
-            }
+            return _reload_requested()
         except (OSError, docker.errors.DockerException) as exc:
             logger.error("Activation failed: %s", type(exc).__name__)
             try:

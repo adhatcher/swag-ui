@@ -210,3 +210,63 @@ def test_unwritable_database_file_fails_fast(tmp_path: Path) -> None:
     database.chmod(0o444)
     with pytest.raises(ValueError, match=r"swag-ui\.sqlite3 is not writable by uid \d+"):
         create_app(make_settings(tmp_path, data_dir=data))
+
+
+def post_new_draft(client: TestClient, headers: dict, name: str):
+    body = {"name": name, "content": "server {\n}\n", "base_hash": ""}
+    return client.post("/api/drafts", json=body, headers=headers)
+
+
+def test_new_draft_diff_is_all_additions(tmp_path: Path, no_docker) -> None:
+    proxy_dir = make_proxy(tmp_path)
+    settings = make_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        headers = login(client, settings)
+        draft = post_new_draft(client, headers, "new.subdomain.conf")
+
+    assert draft.status_code == 200
+    assert draft.json()["diff"].splitlines() == [
+        "--- live/new.subdomain.conf",
+        "+++ draft/new.subdomain.conf",
+        "@@ -0,0 +1,2 @@",
+        "+server {",
+        "+}",
+    ]
+    assert not (proxy_dir / "new.subdomain.conf").exists()
+
+
+@pytest.mark.parametrize("kind", ["file", "broken symlink"])
+def test_new_draft_for_existing_file_conflicts(tmp_path: Path, kind: str) -> None:
+    proxy_dir = make_proxy(tmp_path)
+    name = "one.subdomain.conf"
+    if kind == "broken symlink":
+        name = "two.subdomain.conf"
+        (proxy_dir / name).symlink_to(tmp_path / "nowhere")
+    settings = make_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        headers = login(client, settings)
+        draft = post_new_draft(client, headers, name)
+
+    assert draft.status_code == 409
+    assert "already exists" in draft.json()["detail"]
+
+
+def test_new_draft_needs_subdomain_name(tmp_path: Path) -> None:
+    make_proxy(tmp_path)
+    settings = make_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        headers = login(client, settings)
+        draft = post_new_draft(client, headers, "x.conf")
+
+    assert draft.status_code == 409
+    assert ".subdomain.conf" in draft.json()["detail"]
+
+
+def test_new_draft_rejects_unsafe_name(tmp_path: Path) -> None:
+    make_proxy(tmp_path)
+    settings = make_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        headers = login(client, settings)
+        draft = post_new_draft(client, headers, "../x.subdomain.conf")
+
+    assert draft.status_code == 404
