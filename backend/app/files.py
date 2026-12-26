@@ -34,9 +34,9 @@ def proxy_path(proxy_dir: Path, name: str, pattern: re.Pattern = NAME_PATTERN) -
     raise FileNotFoundError("Proxy file not found")
 
 
-def read_text(directory: Path, name: str, pattern: re.Pattern) -> str:
-    """Read a listed regular UTF-8 file of limited size, never through a symlink."""
-    fd = os.open(proxy_path(directory, name, pattern), os.O_RDONLY | os.O_NOFOLLOW)
+def read_regular(path: Path, flags: int) -> str:
+    """Read a regular UTF-8 file of limited size, opened with the extra ``flags``."""
+    fd = os.open(path, os.O_RDONLY | flags)
     try:
         metadata = os.fstat(fd)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_CONFIG_BYTES:
@@ -50,6 +50,11 @@ def read_text(directory: Path, name: str, pattern: re.Pattern) -> str:
         return content.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise InvalidProxyFile("Proxy file is not UTF-8") from exc
+
+
+def read_text(directory: Path, name: str, pattern: re.Pattern) -> str:
+    """Read a listed regular UTF-8 file of limited size, never through a symlink."""
+    return read_regular(proxy_path(directory, name, pattern), os.O_NOFOLLOW)
 
 
 def read_proxy(proxy_dir: Path, name: str) -> tuple[str, str]:

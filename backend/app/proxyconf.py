@@ -1,11 +1,12 @@
 """Text of SWAG proxy files: the standard layout, SWAG samples and hostname conflicts."""
 
 import ipaddress
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .files import InvalidProxyFile, list_proxies, read_proxy
+from .files import InvalidProxyFile, read_regular
 
 LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 HOSTNAME = re.compile(rf"(?=.{{1,253}}$){LABEL}(?:\.{LABEL})*")
@@ -146,11 +147,13 @@ def render(host: str, route: Route, sample: Sample | None) -> str:
 def serving_file(proxy_dir: Path, subdomain: str, domain: str) -> str | None:
     """Name the file SWAG loads that already serves this hostname, if any."""
     wanted = {f"{subdomain}.*".lower(), f"{subdomain}.{domain}".lower()}
-    for name in list_proxies(proxy_dir):
-        if not name.endswith(LOADED_SUFFIXES):
+    # Not list_proxies: nginx's include glob also loads symlinks and any other non-dot name.
+    for name in sorted(os.listdir(proxy_dir)):
+        if name.startswith(".") or not name.endswith(LOADED_SUFFIXES):
             continue
         try:
-            text, _ = read_proxy(proxy_dir, name)
+            # O_NONBLOCK: opening a FIFO must not wait for a writer.
+            text = read_regular(proxy_dir / name, os.O_NONBLOCK)
         except (OSError, InvalidProxyFile):
             continue
         for match in SERVER_NAMES.finditer(re.sub(r"#.*", "", text)):

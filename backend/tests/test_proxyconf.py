@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,30 @@ def test_serving_file(tmp_path: Path) -> None:
 
     (tmp_path / "wikijs.subdomain.conf").rename(tmp_path / "wikijs.subfolder.conf")
     assert serving_file(tmp_path, "wiki", "example.com") == "wikijs.subfolder.conf"
+
+
+@pytest.mark.parametrize(
+    "name", ["wiki copy.subdomain.conf", "app(1).subdomain.conf", "_x.subfolder.conf"]
+)
+def test_serving_file_scans_every_name_nginx_loads(tmp_path: Path, name: str) -> None:
+    (tmp_path / f".{name}").write_text("server_name wiki.*;\n")
+    assert serving_file(tmp_path, "wiki", "example.com") is None
+
+    (tmp_path / name).write_text("server_name wiki.*;\n")
+    assert serving_file(tmp_path, "wiki", "example.com") == name
+
+
+def test_serving_file_follows_symlinks_without_blocking(tmp_path: Path) -> None:
+    proxy_dir = tmp_path / "proxy-confs"
+    proxy_dir.mkdir()
+    os.mkfifo(proxy_dir / "a.subdomain.conf")
+    (proxy_dir / "b.subdomain.conf").symlink_to(tmp_path / "gone")
+    (proxy_dir / "c.subdomain.conf").mkdir()
+    assert serving_file(proxy_dir, "wiki", "example.com") is None
+
+    (tmp_path / "shared").write_text("server_name wiki.*;\n")
+    (proxy_dir / "d.subdomain.conf").symlink_to(tmp_path / "shared")
+    assert serving_file(proxy_dir, "wiki", "example.com") == "d.subdomain.conf"
 
 
 def test_route_rejects_injection() -> None:
