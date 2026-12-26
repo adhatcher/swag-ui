@@ -8,33 +8,35 @@ from pathlib import Path
 
 MAX_CONFIG_BYTES = 1024 * 1024
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.conf$")
+SAMPLE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.subdomain\.conf\.sample$")
 
 
 class InvalidProxyFile(ValueError):
     pass
 
 
-def valid_name(name: str) -> str:
-    if not NAME_PATTERN.fullmatch(name) or name in {".", ".."}:
+def valid_name(name: str, pattern: re.Pattern = NAME_PATTERN) -> str:
+    if not pattern.fullmatch(name) or name in {".", ".."}:
         raise InvalidProxyFile("Only direct .conf files can be opened")
     return name
 
 
-def proxy_path(proxy_dir: Path, name: str) -> Path:
+def proxy_path(proxy_dir: Path, name: str, pattern: re.Pattern = NAME_PATTERN) -> Path:
     """Return the direct child of ``proxy_dir`` named ``name``.
 
     The returned path is built from the directory listing, never from the caller's
     string, so request input cannot shape a filesystem path.
     """
-    valid_name(name)
+    valid_name(name, pattern)
     for entry in os.listdir(proxy_dir):
         if entry == name:
             return proxy_dir / entry
     raise FileNotFoundError("Proxy file not found")
 
 
-def read_proxy(proxy_dir: Path, name: str) -> tuple[str, str]:
-    fd = os.open(proxy_path(proxy_dir, name), os.O_RDONLY | os.O_NOFOLLOW)
+def read_text(directory: Path, name: str, pattern: re.Pattern) -> str:
+    """Read a listed regular UTF-8 file of limited size, never through a symlink."""
+    fd = os.open(proxy_path(directory, name, pattern), os.O_RDONLY | os.O_NOFOLLOW)
     try:
         metadata = os.fstat(fd)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_CONFIG_BYTES:
@@ -45,10 +47,15 @@ def read_proxy(proxy_dir: Path, name: str) -> tuple[str, str]:
     finally:
         os.close(fd)
     try:
-        decoded = content.decode("utf-8")
+        return content.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise InvalidProxyFile("Proxy file is not UTF-8") from exc
-    return decoded, hashlib.sha256(content).hexdigest()
+
+
+def read_proxy(proxy_dir: Path, name: str) -> tuple[str, str]:
+    text = read_text(proxy_dir, name, NAME_PATTERN)
+    # Strict UTF-8 round-trips exactly, so this is the hash of the bytes on disk.
+    return text, hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def list_proxies(proxy_dir: Path) -> list[str]:

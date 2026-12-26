@@ -27,6 +27,9 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
         "litellm_url": None,
         "litellm_key": None,
         "litellm_model": None,
+        "domain": None,
+        "server_address": None,
+        "tailnet": None,
     }
     values.update(overrides)
     return Settings(**values)
