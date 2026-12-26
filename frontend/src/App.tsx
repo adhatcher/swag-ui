@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { Activity, ArrowRight, Bot, Check, ChevronRight, CircleHelp, FileCode2, KeyRound, LockKeyhole, LogOut, Network, Plus, RefreshCw, Save, Search, ServerCog, ShieldCheck, Sparkles, TriangleAlert, X } from 'lucide-react'
 import { api, message } from './api'
@@ -15,8 +15,13 @@ type Overview = {
 }
 type ProxyFile = { name: string; content: string; sha256: string }
 type Draft = { id: string; diff: string }
+/** A draft with the open file and the text it was saved from. */
+type OpenDraft = Draft & { file: ProxyFile; content: string }
 type Suggestion = { suggestion: string; proposed_content?: string }
 type Screen = 'overview' | 'proxies' | 'integrations'
+
+/** A new file is unsaved even when its text has been emptied. */
+function hasUnsavedEdits(file: ProxyFile | null, content: string) { return file !== null && (file.sha256 === '' || content !== file.content) }
 
 function StatusPill({ value, good }: { value: string; good?: boolean }) {
   return <span className={`status-pill ${good ? 'good' : ''}`}><span className="status-dot" />{value}</span>
@@ -70,7 +75,7 @@ function ProxyPage({ overview, selected, setSelected, file, content, setContent,
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [warning, setWarning] = useState('')
-  const [currentDraft, setCurrentDraft] = useState<Draft | null>(null)
+  const [currentDraft, setCurrentDraft] = useState<OpenDraft | null>(null)
   const [question, setQuestion] = useState('')
   const [excerpt, setExcerpt] = useState('')
   const [preview, setPreview] = useState<{ excerpt: string; question: string; redactedExcerpt: string; redactedQuestion: string } | null>(null)
@@ -83,6 +88,11 @@ function ProxyPage({ overview, selected, setSelected, file, content, setContent,
   const filtered = useMemo(() => overview.proxies.filter(p => p.name.toLowerCase().includes(query.toLowerCase())), [overview.proxies, query])
   const changed = Boolean(file && content !== file.content)
   const isNew = file?.sha256 === ''
+  const unsaved = hasUnsavedEdits(file, content)
+  // What is open now, for code that resumes after a request; its own variables may be out of date.
+  const open = useRef({ file, content })
+  useLayoutEffect(() => { open.current = { file, content } }, [file, content])
+  function isOpen(saved: { file: ProxyFile; content: string }) { return saved.file === open.current.file && saved.content === open.current.content }
   // Keyed on the file itself: two new files share an empty hash, and can even share a name.
   useEffect(() => { setCurrentDraft(null); setError(''); setNotice(''); setWarning(''); setConfirmApply(false); setSuggestion(null); setExcerpt(''); setPreview(null); setQuestion('') }, [selected, file, setSuggestion])
   // flushSync, because focus can only move once the dialog or the closed file is off the page.
@@ -91,7 +101,7 @@ function ProxyPage({ overview, selected, setSelected, file, content, setContent,
     newProxyButton.current?.focus()
   }
   function continueToEditor(name: string, text: string) {
-    if (changed && !window.confirm('Discard unsaved edits and open the new file?')) return
+    if (unsaved && !window.confirm('Discard unsaved edits and open the new file?')) return
     flushSync(() => { setCreating(false); openNewFile(name, text) })
     document.getElementById('config-editor')?.focus()
   }
@@ -107,18 +117,24 @@ function ProxyPage({ overview, selected, setSelected, file, content, setContent,
   }
   async function saveDraft() {
     if (!file || !changed) return
+    const sent = { file, content }
     setBusy(true); setError(''); setNotice(''); setWarning('')
-    try { setCurrentDraft(await api<Draft>('/api/drafts', 'POST', { name: file.name, content, base_hash: file.sha256 }, csrf)); setNotice('Draft saved. Review the diff before activation.') }
-    catch (err) { setError(message(err)) } finally { setBusy(false) }
+    try {
+      const draft = await api<Draft>('/api/drafts', 'POST', { name: file.name, content, base_hash: file.sha256 }, csrf)
+      if (!isOpen(sent)) return // Another file or newer text is open now, so this draft is not for it.
+      setCurrentDraft({ ...draft, ...sent })
+      setNotice('Draft saved. Review the diff before activation.')
+    }
+    catch (err) { if (isOpen(sent)) setError(message(err)) } finally { setBusy(false) }
   }
   async function applyDraft() {
-    if (!currentDraft) return
+    if (!currentDraft || !isOpen(currentDraft)) { setConfirmApply(false); return }
     setBusy(true); setError(''); setNotice(''); setWarning('')
     try {
       const result = await api<{ status: string; message: string }>(`/api/drafts/${encodeURIComponent(currentDraft.id)}/apply`, 'POST', {}, csrf)
       setConfirmApply(false)
       if (result.status === 'reload_requested') {
-        await afterApply(file!.name)
+        await afterApply(currentDraft.file.name)
         setNotice(result.message)
         setCurrentDraft(null)
       } else if (result.status === 'active_state_uncertain') {
@@ -141,7 +157,7 @@ function ProxyPage({ overview, selected, setSelected, file, content, setContent,
     try { setSuggestion(await api<Suggestion>('/api/ai/suggest', 'POST', { name: file.name, excerpt: preview.redactedExcerpt, question: preview.redactedQuestion }, csrf)) }
     catch (err) { setAiError(message(err)) } finally { setAiBusy(false) }
   }
-  return <><div className="page-head"><div><div className="eyebrow">CONFIGURATION / PROXY FILES</div><h1>Proxy workspace<span className="period">.</span></h1><p>Inspect, edit, and review changes before they reach SWAG.</p></div></div><div className="workspace"><section className="file-sidebar" aria-label="Proxy files"><div className="file-sidebar-head"><span>PROXY FILES</span><strong>{overview.proxies.length}</strong></div><button ref={newProxyButton} className="outline-button new-proxy-button" onClick={() => setCreating(true)} disabled={busy}><Plus size={16} /> New proxy</button><div className="search-box"><Search size={17} /><input aria-label="Search proxy files" placeholder="Find a file..." value={query} onChange={e => setQuery(e.target.value)} /></div><div className="file-list">{filtered.map(proxy => <button key={proxy.name} onClick={() => { if (!changed || window.confirm('Discard unsaved edits and open another file?')) setSelected(proxy.name) }} className={(file?.name ?? selected) === proxy.name ? 'selected' : ''}><FileCode2 size={17} /><span>{proxy.name}</span><span className={`tiny-dot ${proxy.active === true ? 'lit' : ''}`} title={proxy.active === null ? 'Activity unknown' : proxy.active ? 'Active' : 'Inactive'} /></button>)}{!filtered.length && <p className="empty-copy">No matching files.</p>}</div><div className="file-sidebar-foot"><LockKeyhole size={15} />Changes are saved as drafts first.</div></section><section className="editor-panel">{!file ? <div className="editor-empty"><FileCode2 size={42} /><h2>Select a proxy file</h2><p>Choose a file to inspect its current contents and prepare a draft.</p></div> : <><div className="editor-head"><div><div className="editor-breadcrumb">SWAG / NGINX / PROXY-CONFS</div><h2>{file.name}</h2></div>{isNew ? <span className="hash">New file</span> : <span className="hash" title={file.sha256}>SHA {file.sha256.slice(0, 10)}…</span>}</div><div className="editor-toolbar"><span><span className="unsaved-dot" />{changed || isNew ? 'Unsaved changes' : 'Current file'}</span><button onClick={discardEdits} disabled={isNew ? busy : !changed}>Discard edits</button></div><label className="sr-only" htmlFor="config-editor">Configuration for {file.name}</label><textarea id="config-editor" className="code-editor" spellCheck={false} value={content} onChange={e => { setContent(e.target.value); setCurrentDraft(null); setNotice('') }} /><div className="editor-actions"><span>Review every change before activation.</span><button className="primary-button" disabled={!changed || busy || !csrf} onClick={saveDraft}><Save size={17} />{busy ? 'Working…' : 'Save draft'}</button></div>{error && <div className="inline-alert error" role="alert">{error}</div>}{notice && <div className="inline-alert success" role="status"><Check size={16} />{notice}</div>}{warning && <div className="inline-alert warning" role="alert"><TriangleAlert size={16} />{warning}</div>}{currentDraft && <div className="draft-panel"><div className="draft-heading"><div><div className="eyebrow">CHANGE REVIEW</div><h3>Draft diff</h3></div><StatusPill value="Pending review" /></div><pre className="diff-view">{currentDraft.diff || 'No differences returned.'}</pre><div className="draft-actions"><span>Activation validates the live file before reloading SWAG.</span><button className="primary-button" onClick={() => setConfirmApply(true)} disabled={busy || !csrf}>Activate draft <ArrowRight size={16} /></button></div></div>}</>}</section></div>
+  return <><div className="page-head"><div><div className="eyebrow">CONFIGURATION / PROXY FILES</div><h1>Proxy workspace<span className="period">.</span></h1><p>Inspect, edit, and review changes before they reach SWAG.</p></div></div><div className="workspace"><section className="file-sidebar" aria-label="Proxy files"><div className="file-sidebar-head"><span>PROXY FILES</span><strong>{overview.proxies.length}</strong></div><button ref={newProxyButton} className="outline-button new-proxy-button" onClick={() => setCreating(true)} disabled={busy}><Plus size={16} /> New proxy</button><div className="search-box"><Search size={17} /><input aria-label="Search proxy files" placeholder="Find a file..." value={query} onChange={e => setQuery(e.target.value)} /></div><div className="file-list">{filtered.map(proxy => <button key={proxy.name} onClick={() => { if (!unsaved || window.confirm('Discard unsaved edits and open another file?')) setSelected(proxy.name) }} className={(file?.name ?? selected) === proxy.name ? 'selected' : ''}><FileCode2 size={17} /><span>{proxy.name}</span><span className={`tiny-dot ${proxy.active === true ? 'lit' : ''}`} title={proxy.active === null ? 'Activity unknown' : proxy.active ? 'Active' : 'Inactive'} /></button>)}{!filtered.length && <p className="empty-copy">No matching files.</p>}</div><div className="file-sidebar-foot"><LockKeyhole size={15} />Changes are saved as drafts first.</div></section><section className="editor-panel">{!file ? <div className="editor-empty"><FileCode2 size={42} /><h2>Select a proxy file</h2><p>Choose a file to inspect its current contents and prepare a draft.</p></div> : <><div className="editor-head"><div><div className="editor-breadcrumb">SWAG / NGINX / PROXY-CONFS</div><h2>{file.name}</h2></div>{isNew ? <span className="hash">New file</span> : <span className="hash" title={file.sha256}>SHA {file.sha256.slice(0, 10)}…</span>}</div><div className="editor-toolbar"><span><span className="unsaved-dot" />{changed || isNew ? 'Unsaved changes' : 'Current file'}</span><button onClick={discardEdits} disabled={isNew ? busy : !changed}>Discard edits</button></div><label className="sr-only" htmlFor="config-editor">Configuration for {file.name}</label><textarea id="config-editor" className="code-editor" spellCheck={false} value={content} onChange={e => { setContent(e.target.value); setCurrentDraft(null); setNotice('') }} /><div className="editor-actions"><span>Review every change before activation.</span><button className="primary-button" disabled={!changed || busy || !csrf} onClick={saveDraft}><Save size={17} />{busy ? 'Working…' : 'Save draft'}</button></div>{error && <div className="inline-alert error" role="alert">{error}</div>}{notice && <div className="inline-alert success" role="status"><Check size={16} />{notice}</div>}{warning && <div className="inline-alert warning" role="alert"><TriangleAlert size={16} />{warning}</div>}{currentDraft && <div className="draft-panel"><div className="draft-heading"><div><div className="eyebrow">CHANGE REVIEW</div><h3>Draft diff</h3></div><StatusPill value="Pending review" /></div><pre className="diff-view">{currentDraft.diff || 'No differences returned.'}</pre><div className="draft-actions"><span>Activation validates the live file before reloading SWAG.</span><button className="primary-button" onClick={() => setConfirmApply(true)} disabled={busy || !csrf}>Activate draft <ArrowRight size={16} /></button></div></div>}</>}</section></div>
     {file && !isNew && <section className="ai-section"><div className="ai-icon"><Sparkles size={22} /></div><div><div className="eyebrow">ASSISTED CONFIGURATION</div><h2>Need a second set of eyes?</h2><p>Choose exactly what to share with your AI gateway. Suggestions never change a file automatically.</p></div><button className="outline-button" onClick={() => setShowAi(!showAi)} aria-expanded={showAi}>{showAi ? 'Close assistant' : 'Ask assistant'} <ArrowRight size={16} /></button></section>}
     {file && !isNew && showAi && <section className="ai-panel"><div className="panel-head"><div><div className="eyebrow">AI ASSISTANT</div><h2>Review the excerpt you send</h2></div><Bot size={22} /></div><div className="ai-fields"><label>Configuration excerpt<textarea value={excerpt} onChange={e => { setExcerpt(e.target.value); setPreview(null); setSuggestion(null) }} placeholder="Paste only the lines you want the assistant to review. Remove passwords, tokens, and private hostnames." rows={7} /></label><label>What would you like help with?<textarea value={question} onChange={e => { setQuestion(e.target.value); setPreview(null); setSuggestion(null) }} placeholder="For example: How should I set up this proxy's websocket headers?" rows={3} /></label></div><button className="outline-button" onClick={previewAi} disabled={aiBusy || !excerpt.trim() || !question.trim() || !csrf}>{aiBusy && preview === null ? 'Preparing preview…' : 'Preview redaction'}</button>{preview !== null && preview.excerpt === excerpt && preview.question === question && <div className="ai-preview"><div className="eyebrow">EXACT TEXT TO SEND</div><p>Review the excerpt and question below. These are the user supplied fields sent to LiteLLM when you choose Get suggestion. Remove private hostnames or other details you do not want to share.</p><strong>Question</strong><pre>{preview.redactedQuestion}</pre><strong>Configuration excerpt</strong><pre>{preview.redactedExcerpt}</pre><button className="primary-button" onClick={askAi} disabled={aiBusy || !preview.redactedExcerpt.trim() || !preview.redactedQuestion.trim() || !csrf}><Sparkles size={16} />{aiBusy ? 'Getting suggestion…' : 'Get suggestion'}</button></div>}{aiError && <div className="inline-alert error" role="alert">{aiError}</div>}{suggestion && <div className="suggestion"><div className="eyebrow">SUGGESTION</div><p>{suggestion.suggestion}</p>{suggestion.proposed_content && <><pre>{suggestion.proposed_content}</pre><button className="outline-button" onClick={() => { setContent(suggestion.proposed_content!); setCurrentDraft(null); setNotice('Suggestion copied to editor. Save it as a draft to review the diff.'); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>Copy to editor</button></>}</div>}</section>}
     {confirmApply && <div className="modal-backdrop" role="presentation"><div className="modal" role="dialog" aria-modal="true" aria-labelledby="apply-title"><button className="modal-close" aria-label="Close" onClick={() => setConfirmApply(false)}><X size={19} /></button><div className="modal-icon"><TriangleAlert size={26} /></div><div className="eyebrow">ACTIVATION CHECKPOINT</div><h2 id="apply-title">Activate this draft?</h2><p>This will validate the configuration and ask SWAG to reload. Review the diff and make sure the change is intended.</p>{isNew && <p className="public-warning">Anyone on the internet may be able to reach this service. Make sure it has its own login.</p>}<div className="modal-file"><FileCode2 size={18} />{file?.name}</div><div className="modal-actions"><button className="outline-button" onClick={() => setConfirmApply(false)}>Keep reviewing</button><button className="primary-button" disabled={busy} onClick={applyDraft}>{busy ? 'Activating…' : 'Activate draft'}</button></div></div></div>}
@@ -174,7 +190,11 @@ export default function App() {
     // Logout clears the server session, including its CSRF token; fetch a fresh one so the next sign-in is accepted.
     try { setSession(await api<Session>('/api/session')) } catch (err) { setSession({ authenticated: false }); setError(message(err)) }
   }
-  function openProxy(name: string) { setSelected(name); setScreen('proxies') }
+  function openProxy(name: string) {
+    // Opening the selected file again keeps its edits, so there is nothing to ask.
+    if (name !== selected && hasUnsavedEdits(file, content) && !window.confirm('Discard unsaved edits and open another file?')) return
+    setSelected(name); setScreen('proxies')
+  }
   function openNewFile(name: string, text: string) { setSelected(null); setFile({ name, content: '', sha256: '' }); setContent(text) }
   function closeNewFile() { setFile(null); setContent('') }
   async function afterApply(name: string) { const updated = await api<ProxyFile>(`/api/proxies/${encodeURIComponent(name)}`); setFile(updated); setContent(updated.content); await refresh() }

@@ -48,7 +48,7 @@
   padding: 0;
 }
 
-.new-proxy .field > label,
+.new-proxy .field > label:not(.access-choice),
 .new-proxy legend {
   color: #45665a;
   display: block;
@@ -214,4 +214,10 @@
   color: #26765b;
   font-size: 13px;
   grid-column: 1 / -1;
+}
+
+@media (max-width: 620px) {
+  .copy-text {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
