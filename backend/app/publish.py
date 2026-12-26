@@ -106,7 +106,10 @@ def list_containers(client, swag_name: str) -> list[dict]:
     found = []
     for entry in client.api.containers(all=True):
         # Extra names with a second slash are link aliases.
-        name = next(value[1:] for value in entry["Names"] if value.count("/") == 1)
+        names = [value[1:] for value in entry.get("Names") or [] if value.count("/") == 1]
+        if not names:
+            continue  # Docker can list a container without a name, such as one being removed.
+        name = names[0]
         if name.lower() != swag_name.lower():
             found.append({"name": name, "state": entry["State"], "image": entry["Image"]})
     return sorted(found, key=lambda item: item["name"].lower())
@@ -287,17 +290,33 @@ def _find_sample(
     return None, None, unusable
 
 
-def _check_name_is_free(settings: Settings, subdomain: str) -> None:
+def _check_name_is_free(settings: Settings, subdomain: str) -> str | None:
+    """Refuse a public name that is taken; return a note about files that were not checked."""
     file_name = f"{subdomain}.subdomain.conf"
     with _listing_proxy_folder():
-        # The listing also catches folders and broken links, which serving_file skips.
+        # The listing also catches folders and broken links, which serving_file cannot read.
         listed = os.listdir(settings.proxy_dir)
-        # serving_file skips files it cannot read, so it only fails on its own listing.
-        other = serving_file(settings.proxy_dir, subdomain, settings.domain)
+        # serving_file reports files it cannot read, so it only fails on its own listing.
+        other, unchecked = serving_file(settings.proxy_dir, subdomain, settings.domain)
     if file_name in listed:
         raise PublishError(f"{file_name} already exists.")
     if other:
         raise PublishError(f"{other} already serves {subdomain}.{settings.domain}.")
+    return f"Could not check {', '.join(unchecked)} for this address." if unchecked else None
+
+
+def _existing_access(settings: Settings, subdomain: str) -> str | None:
+    """Note that SWAG already serves this name, which a private service does not change."""
+    if not settings.domain:
+        return None
+    with _listing_proxy_folder():
+        other, _ = serving_file(settings.proxy_dir, subdomain, settings.domain)
+    if not other:
+        return None
+    return (
+        f"{other} already serves {subdomain}.{settings.domain} through SWAG. "
+        "That stays public or private as it is now."
+    )
 
 
 def _validated(request: PublishRequest, settings: Settings) -> str:
@@ -315,10 +334,8 @@ def _validated(request: PublishRequest, settings: Settings) -> str:
         subdomain = normalise_subdomain(label, settings.domain)
     except ValueError as exc:
         raise PublishError(str(exc)) from exc
-    if request.access == "public":
-        if not settings.domain:
-            raise PublishError("Set SWAG_UI_DOMAIN to publish a public service.")
-        _check_name_is_free(settings, subdomain)
+    if request.access == "public" and not settings.domain:
+        raise PublishError("Set SWAG_UI_DOMAIN to publish a public service.")
     return subdomain
 
 
@@ -337,11 +354,12 @@ def plan(request: PublishRequest, *, settings: Settings, client) -> dict:
     """Decide the route for a new service and build what the user needs to publish it."""
     subdomain = _validated(request, settings)
     public = request.access == "public"
+    name_note = (_check_name_is_free if public else _existing_access)(settings, subdomain)
     name, attrs = _inspect(client, request.container.strip(), settings.swag_container_name)
     file_name, sample, unusable = _find_sample(settings, name, attrs["Config"]["Image"])
-    note = None
+    sample_note = None
     if unusable and not sample:
-        note = f"The sample {unusable} could not be used, " + (
+        sample_note = f"The sample {unusable} could not be used, " + (
             "so the standard layout is used." if public else "so check the protocol and port."
         )
     host = (
@@ -359,7 +377,7 @@ def plan(request: PublishRequest, *, settings: Settings, client) -> dict:
         "route": None,
         "reason": "",
         "sample": file_name,
-        "note": note,
+        "note": " ".join(filter(None, (sample_note, name_note))) or None,
     }
     protocol = request.protocol or (sample.protocol if sample else "http")
 

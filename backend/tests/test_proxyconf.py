@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.app.files import SAMPLE_PATTERN, InvalidProxyFile, read_text
+from backend.app.files import MAX_CONFIG_BYTES, SAMPLE_PATTERN, InvalidProxyFile, read_text
 from backend.app.proxyconf import (
     Route,
     Sample,
@@ -141,20 +141,25 @@ def test_serving_file(tmp_path: Path) -> None:
     write("a.subdomain.conf", "#server_name wiki.*;\n    server_name wiki2.* *.example.com;")
     write("b.subdomain.conf", r"server_name ~^wiki\.example\.com$;")
     write("c.subdomain.conf", r'server_name b.* "~^[0-9]{1,3}\.b\..*$";')
-    assert serving_file(tmp_path, "b", "example.com") == "c.subdomain.conf"
+    assert serving_file(tmp_path, "b", "example.com")[0] == "c.subdomain.conf"
     write("x.subdomain copy.conf", "server_name wiki.*;")
     write("y.conf", "server_name wiki.*;")
     (tmp_path / "bad.subdomain.conf").write_bytes(b"\xff server_name wiki.*;")
-    assert serving_file(tmp_path, "wiki", "example.com") is None
+    assert serving_file(tmp_path, "wiki", "example.com")[0] is None
+    assert serving_file(tmp_path, "wiki", "example.com")[1] == ["bad.subdomain.conf"]
 
     write("wikijs.subdomain.conf", "server_name other.* wiki.*;")
-    assert serving_file(tmp_path, "wiki", "example.com") == "wikijs.subdomain.conf"
+    assert serving_file(tmp_path, "wiki", "example.com")[0] == "wikijs.subdomain.conf"
 
     write("wikijs.subdomain.conf", "server_name\n        WIKI.example.com;")
-    assert serving_file(tmp_path, "wiki", "example.com") == "wikijs.subdomain.conf"
+    assert serving_file(tmp_path, "wiki", "example.com")[0] == "wikijs.subdomain.conf"
+
+    for quoted in ['"wiki.example.com"', "'wiki.example.com'", "other.* 'Wiki.*'"]:
+        write("wikijs.subdomain.conf", f"server_name {quoted};")
+        assert serving_file(tmp_path, "wiki", "example.com")[0] == "wikijs.subdomain.conf"
 
     (tmp_path / "wikijs.subdomain.conf").rename(tmp_path / "wikijs.subfolder.conf")
-    assert serving_file(tmp_path, "wiki", "example.com") == "wikijs.subfolder.conf"
+    assert serving_file(tmp_path, "wiki", "example.com")[0] == "wikijs.subfolder.conf"
 
 
 @pytest.mark.parametrize(
@@ -162,10 +167,10 @@ def test_serving_file(tmp_path: Path) -> None:
 )
 def test_serving_file_scans_every_name_nginx_loads(tmp_path: Path, name: str) -> None:
     (tmp_path / f".{name}").write_text("server_name wiki.*;\n")
-    assert serving_file(tmp_path, "wiki", "example.com") is None
+    assert serving_file(tmp_path, "wiki", "example.com")[0] is None
 
     (tmp_path / name).write_text("server_name wiki.*;\n")
-    assert serving_file(tmp_path, "wiki", "example.com") == name
+    assert serving_file(tmp_path, "wiki", "example.com")[0] == name
 
 
 def test_serving_file_follows_symlinks_without_blocking(tmp_path: Path) -> None:
@@ -174,11 +179,23 @@ def test_serving_file_follows_symlinks_without_blocking(tmp_path: Path) -> None:
     os.mkfifo(proxy_dir / "a.subdomain.conf")
     (proxy_dir / "b.subdomain.conf").symlink_to(tmp_path / "gone")
     (proxy_dir / "c.subdomain.conf").mkdir()
-    assert serving_file(proxy_dir, "wiki", "example.com") is None
+    assert serving_file(proxy_dir, "wiki", "example.com")[0] is None
 
     (tmp_path / "shared").write_text("server_name wiki.*;\n")
     (proxy_dir / "d.subdomain.conf").symlink_to(tmp_path / "shared")
-    assert serving_file(proxy_dir, "wiki", "example.com") == "d.subdomain.conf"
+    assert serving_file(proxy_dir, "wiki", "example.com")[0] == "d.subdomain.conf"
+
+
+def test_serving_file_names_files_it_cannot_check(tmp_path: Path) -> None:
+    (tmp_path / "a.subdomain.conf").write_bytes(b"\xff")
+    (tmp_path / "b.subfolder.conf").write_text("#" * (MAX_CONFIG_BYTES + 1))
+    (tmp_path / "c.subdomain.conf").symlink_to(tmp_path / "gone")
+    (tmp_path / "ignored.conf").write_bytes(b"\xff")
+    unchecked = ["a.subdomain.conf", "b.subfolder.conf", "c.subdomain.conf"]
+    assert serving_file(tmp_path, "wiki", "example.com") == (None, unchecked)
+
+    (tmp_path / "aa.subdomain.conf").write_text("server_name wiki.*;\n")
+    assert serving_file(tmp_path, "wiki", "example.com") == ("aa.subdomain.conf", unchecked)
 
 
 def test_route_rejects_injection() -> None:

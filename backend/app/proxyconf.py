@@ -144,9 +144,22 @@ def render(host: str, route: Route, sample: Sample | None) -> str:
     return text
 
 
-def serving_file(proxy_dir: Path, subdomain: str, domain: str) -> str | None:
-    """Name the file SWAG loads that already serves this hostname, if any."""
+def server_names(text: str) -> list[str]:
+    """Every name in the text's ``server_name`` directives, lowercased and without quotes."""
+    return [
+        name.strip("\"'")
+        for match in SERVER_NAMES.finditer(re.sub(r"#.*", "", text))
+        for name in match[1].lower().split()
+    ]
+
+
+def serving_file(proxy_dir: Path, subdomain: str, domain: str) -> tuple[str | None, list[str]]:
+    """Name the file SWAG loads that already serves this hostname, if any.
+
+    Also list the files SWAG loads that could not be read, so could not be checked.
+    """
     wanted = {f"{subdomain}.*".lower(), f"{subdomain}.{domain}".lower()}
+    serving, unchecked = None, []
     # Not list_proxies: nginx's include glob also loads symlinks and any other non-dot name.
     for name in sorted(os.listdir(proxy_dir)):
         if name.startswith(".") or not name.endswith(LOADED_SUFFIXES):
@@ -155,8 +168,8 @@ def serving_file(proxy_dir: Path, subdomain: str, domain: str) -> str | None:
             # O_NONBLOCK: opening a FIFO must not wait for a writer.
             text = read_regular(proxy_dir / name, os.O_NONBLOCK)
         except (OSError, InvalidProxyFile):
+            unchecked.append(name)
             continue
-        for match in SERVER_NAMES.finditer(re.sub(r"#.*", "", text)):
-            if wanted.intersection(match[1].lower().split()):
-                return name
-    return None
+        if serving is None and wanted.intersection(server_names(text)):
+            serving = name
+    return serving, unchecked

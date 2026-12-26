@@ -162,6 +162,15 @@ def test_list_containers_is_sorted_and_hides_swag() -> None:
     ]
 
 
+@pytest.mark.parametrize("names", [{"Names": None}, {}, {"Names": []}, {"Names": ["/a/alias"]}])
+def test_list_containers_skips_entries_without_a_name(names: dict) -> None:
+    client = FakeClient(shared("zeta"))
+    listed = client.api.containers(all=True)
+    client.api.containers = lambda all: [{"State": "dead", "Image": "x", **names}, *listed]
+
+    assert [item["name"] for item in list_containers(client, "swag")] == ["zeta"]
+
+
 def test_shared_network_uses_name_and_internal_port(proxy_dir: Path) -> None:
     result = run(proxy_dir, FakeClient(shared()))
 
@@ -677,3 +686,38 @@ def test_unlistable_folder_during_conflict_check(proxy_dir: Path, monkeypatch) -
 
     with pytest.raises(ProxyFolderUnavailable):
         run(proxy_dir, FakeClient(shared()))
+
+
+def test_public_note_names_files_that_could_not_be_checked(proxy_dir: Path) -> None:
+    (proxy_dir / "old.subdomain.conf").write_bytes(b"\xff")
+    client = FakeClient(published())
+    unchecked = "Could not check old.subdomain.conf for this address."
+
+    assert run(proxy_dir, client)["note"] == unchecked
+    assert run(proxy_dir, client, access="private")["note"] is None
+
+    (proxy_dir / "older.subfolder.conf").write_bytes(b"\xff")
+    (proxy_dir / "wikijs3.subdomain.conf.sample").write_text("server {}\n")
+    note = run(proxy_dir, client)["note"]
+    assert "wikijs3.subdomain.conf.sample could not be used" in note
+    assert note.endswith(
+        " Could not check old.subdomain.conf, older.subfolder.conf for this address."
+    )
+
+
+def test_private_note_says_existing_access_stays(proxy_dir: Path) -> None:
+    (proxy_dir / "wikijs.subdomain.conf").write_text("server { server_name wiki.*; }\n")
+    client = FakeClient(published())
+    existing = (
+        "wikijs.subdomain.conf already serves wiki.example.com through SWAG. "
+        "That stays public or private as it is now."
+    )
+
+    assert run(proxy_dir, client, access="private")["note"] == existing
+    without_domain = run(proxy_dir, client, access="private", settings={"domain": None})
+    assert without_domain["note"] is None
+
+    (proxy_dir / "wikijs3.subdomain.conf.sample").write_text("server {}\n")
+    note = run(proxy_dir, client, access="private")["note"]
+    assert "wikijs3.subdomain.conf.sample could not be used" in note
+    assert note.endswith(f" {existing}")
