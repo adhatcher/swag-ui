@@ -5,3 +5,213 @@
 .ai-preview{margin-top:18px;border:1px solid #d5e8d9;background:#f6fbf5;border-radius:10px;padding:18px}
 .ai-preview p{font-size:14px;line-height:1.55;color:#607b6c;margin:8px 0 12px}
 .ai-preview pre{max-height:260px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;border:1px solid #e1eae0;border-radius:8px;padding:13px;font:14px/1.6 var(--mono);color:#244437}
+
+.new-proxy-button {
+  margin: 0 11px 12px;
+}
+
+.modal .public-warning {
+  background: #fff8e9;
+  border-radius: 8px;
+  color: #7a5a1c;
+  padding: 10px 12px;
+}
+
+/* A native modal dialog: the browser places it, so undo .modal's own positioning. */
+.new-proxy {
+  border: 0;
+  color: inherit;
+  height: fit-content;
+  inset: 0;
+  margin: auto;
+  max-height: calc(100dvh - 32px);
+  max-width: 540px;
+  overflow: auto;
+  position: fixed;
+  width: calc(100% - 32px);
+}
+
+.new-proxy::backdrop {
+  background: #0b1d22a8;
+}
+
+.new-proxy form {
+  display: grid;
+  gap: 18px;
+  margin-top: 18px;
+}
+
+.new-proxy .field {
+  border: 0;
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+}
+
+.new-proxy .field > label,
+.new-proxy legend {
+  color: #45665a;
+  display: block;
+  font-size: 14px;
+  font-weight: 700;
+  margin-bottom: 7px;
+  padding: 0;
+}
+
+.new-proxy .field > input,
+.new-proxy select {
+  background: #fff;
+  border: 1px solid #b9c8be;
+  border-radius: 9px;
+  color: var(--ink);
+  font: inherit;
+  font-size: 16px;
+  height: 45px;
+  padding: 0 12px;
+  width: 100%;
+}
+
+.new-proxy select:focus-visible {
+  outline: 3px solid #76baac;
+  outline-offset: 3px;
+}
+
+.new-proxy p {
+  color: #5c7066;
+  font-size: 14px;
+  line-height: 1.5;
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.access-choice {
+  align-items: flex-start;
+  cursor: pointer;
+  display: flex;
+  gap: 10px;
+  padding: 7px 0;
+}
+
+.access-choice input {
+  accent-color: #26765b;
+  flex: none;
+  height: 18px;
+  margin: 2px 0 0;
+  width: 18px;
+}
+
+.access-choice span {
+  color: #5c7066;
+  font-size: 14px;
+}
+
+.access-choice strong {
+  color: var(--ink);
+  display: block;
+  font-size: 15px;
+}
+
+.access-choice:has(input:disabled) {
+  cursor: not-allowed;
+  opacity: .6;
+}
+
+.new-address,
+.plan-route {
+  background: #f3f7f2;
+  border-radius: 8px;
+  font-size: 14px;
+  margin: 0;
+  overflow-wrap: anywhere;
+  padding: 12px;
+}
+
+.new-address span,
+.plan-route dt {
+  color: #5c7066;
+  font-size: 13px;
+}
+
+.new-address strong {
+  display: block;
+  font-weight: 600;
+  margin-top: 3px;
+}
+
+.plan-route {
+  display: grid;
+  gap: 10px;
+}
+
+.plan-route dd {
+  font-family: var(--mono);
+  margin: 3px 0 0;
+}
+
+/* Kept on the page while empty, so screen readers announce what appears in it. */
+.plan-status:empty {
+  margin-top: -18px;
+}
+
+.new-proxy h3 {
+  font-size: 17px;
+  margin: 0;
+}
+
+.new-proxy .form-error {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.plan-choices {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: 1fr 1fr;
+}
+
+.plan-choices .wide {
+  grid-column: 1 / -1;
+}
+
+.private-steps {
+  border-top: 1px solid var(--line);
+  margin-top: 22px;
+  padding-top: 20px;
+}
+
+.private-steps ol {
+  font-size: 15px;
+  line-height: 1.5;
+  margin: 14px 0;
+  padding-left: 22px;
+}
+
+.private-steps li + li {
+  margin-top: 14px;
+}
+
+.private-steps code {
+  font: 13px/1.6 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.copy-text {
+  align-items: center;
+  display: grid;
+  gap: 6px 8px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  margin-top: 8px;
+}
+
+.copy-text code {
+  background: #15282b;
+  border-radius: 8px;
+  color: #dcf0df;
+  padding: 10px 12px;
+}
+
+.copy-outcome {
+  color: #26765b;
+  font-size: 13px;
+  grid-column: 1 / -1;
+}
