@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -381,6 +382,7 @@ def test_containers_are_listed_with_the_publishing_settings(publishing, monkeypa
         docker.errors.DockerException("no socket"),
         docker.errors.APIError("server error"),
         requests.exceptions.ReadTimeout("timed out"),
+        requests.exceptions.ConnectionError("refused"),
         PermissionError("denied"),
     ],
 )
@@ -405,6 +407,23 @@ def test_docker_failure_is_503_not_missing(publishing, monkeypatch, error, stage
         assert response.json() == {"detail": "Could not check Docker. Is the socket available?"}
     if stage == "call":
         assert docker_fake.closed == docker_fake.opened == 2
+
+
+PROXY_UNREADABLE = "Could not read the proxy folder. Check its mount and permissions."
+
+
+@pytest.mark.parametrize("access", ["public", "private"])
+def test_missing_proxy_folder_is_503_not_docker(
+    publishing, tmp_path: Path, monkeypatch, access
+) -> None:
+    client, headers = publishing
+    use_docker(monkeypatch, ApiDocker(wiki()))
+    shutil.rmtree(tmp_path / "proxy-confs")
+
+    response = client.post("/api/publish/plan", json=plan_body(access=access), headers=headers)
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": PROXY_UNREADABLE}
 
 
 def test_missing_swag_container_is_503_naming_the_setting(publishing, monkeypatch) -> None:

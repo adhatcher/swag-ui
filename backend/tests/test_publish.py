@@ -6,6 +6,7 @@ import pytest
 
 from backend.app.publish import (
     ContainerNotFound,
+    ProxyFolderUnavailable,
     PublishError,
     PublishRequest,
     list_containers,
@@ -666,3 +667,13 @@ def test_docker_is_given_its_own_name(proxy_dir: Path) -> None:
 
     assert client.requested[0] == typed
     assert client.requested[0] is not typed
+
+
+def test_unlistable_folder_during_conflict_check(proxy_dir: Path, monkeypatch) -> None:
+    def refuse(*args):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("backend.app.publish.serving_file", refuse)
+
+    with pytest.raises(ProxyFolderUnavailable):
+        run(proxy_dir, FakeClient(shared()))

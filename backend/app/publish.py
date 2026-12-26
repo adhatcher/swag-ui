@@ -8,6 +8,8 @@ returned or logged.
 import difflib
 import ipaddress
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import docker
@@ -39,6 +41,18 @@ class ContainerNotFound(LookupError):
 
 class PublishError(ValueError):
     pass
+
+
+class ProxyFolderUnavailable(OSError):
+    """The proxy folder cannot be listed. An ``OSError`` that is not a Docker failure."""
+
+
+@contextmanager
+def _listing_proxy_folder() -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        raise ProxyFolderUnavailable("The proxy folder cannot be listed") from exc
 
 
 @dataclass(frozen=True)
@@ -255,7 +269,9 @@ def _find_sample(
 ) -> tuple[str | None, Sample | None, str]:
     """Return the first usable sample for the container, and any unusable one passed over."""
     image_name = image.split("@")[0].rsplit("/", 1)[-1].split(":")[0]
-    entries = {entry.lower(): entry for entry in sorted(os.listdir(settings.proxy_dir))}
+    with _listing_proxy_folder():
+        listed = os.listdir(settings.proxy_dir)
+    entries = {entry.lower(): entry for entry in sorted(listed)}
     unusable = ""
     for key in dict.fromkeys((name.lower(), image_name.lower())):
         file_name = entries.get(f"{key}.subdomain.conf.sample")
@@ -273,10 +289,14 @@ def _find_sample(
 
 def _check_name_is_free(settings: Settings, subdomain: str) -> None:
     file_name = f"{subdomain}.subdomain.conf"
-    # The listing also catches folders and broken links, which serving_file skips.
-    if file_name in os.listdir(settings.proxy_dir):
+    with _listing_proxy_folder():
+        # The listing also catches folders and broken links, which serving_file skips.
+        listed = os.listdir(settings.proxy_dir)
+        # serving_file skips files it cannot read, so it only fails on its own listing.
+        other = serving_file(settings.proxy_dir, subdomain, settings.domain)
+    if file_name in listed:
         raise PublishError(f"{file_name} already exists.")
-    if other := serving_file(settings.proxy_dir, subdomain, settings.domain):
+    if other:
         raise PublishError(f"{other} already serves {subdomain}.{settings.domain}.")
 
 

@@ -23,6 +23,7 @@ from backend.app.drafts import DraftStore
 from backend.app.files import InvalidProxyFile, list_proxies, read_proxy
 from backend.app.publish import (
     ContainerNotFound,
+    ProxyFolderUnavailable,
     PublishError,
     PublishRequest,
     list_containers,
@@ -31,6 +32,7 @@ from backend.app.publish import (
 from backend.app.settings import Settings
 
 DOCKER_UNAVAILABLE = "Could not check Docker. Is the socket available?"
+PROXY_FOLDER_UNAVAILABLE = "Could not read the proxy folder. Check its mount and permissions."
 
 
 class HostCheckMiddleware(TrustedHostMiddleware):
@@ -219,6 +221,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 f"Could not find the SWAG container, {settings.swag_container_name}. "
                 "Set SWAG_CONTAINER_NAME to its name.",
             ) from exc
+        except ProxyFolderUnavailable as exc:
+            # An OSError too, so it has to be caught before the Docker failures.
+            raise HTTPException(503, PROXY_FOLDER_UNAVAILABLE) from exc
         except (docker.errors.DockerException, OSError) as exc:
             raise HTTPException(503, DOCKER_UNAVAILABLE) from exc
 
