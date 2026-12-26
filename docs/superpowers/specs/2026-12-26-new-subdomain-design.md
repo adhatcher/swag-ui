@@ -48,7 +48,7 @@ The form says that Private adds an address and does not change existing access. 
 
 ## Rules
 
-**Subdomain.** One DNS label; input is lowercased, and a pasted full address has the domain removed. The rest of this rule applies to public services. The file is `<subdomain>.subdomain.conf`, the form SWAG loads. Refuse it if that file exists, or if another loadable file already serves the hostname through its `server_name`, naming that file. For example, `wiki` is already served by `wikijs.subdomain.conf`. Quoted names count. A loadable file that cannot be read is named in a note, because it could not be checked. This check covers the proxy folder only; nginx covers the rest at activation.
+**Subdomain.** One DNS label; input is lowercased, and a pasted full address has the domain removed. The rest of this rule applies to public services. The file is `<subdomain>.subdomain.conf`, the form SWAG loads. Refuse it if that file exists, or if another loadable file already serves the hostname through its `server_name`, naming that file. For example, `wiki` is already served by `wikijs.subdomain.conf`. Quoted names count. A loadable file that cannot be read is named in a note, because it could not be checked. This check covers the proxy folder only. At activation nginx reports the same name listed twice anywhere, but not a wildcard or regex name that also matches.
 
 **Container.** Required, and must exist in Docker; otherwise the app says so and suggests names that are close. The name is compared ignoring case, and Docker's own spelling is written to the file. Stopped containers are allowed and marked. SWAG itself is refused. If Docker cannot be reached, the app says it could not check, rather than that the container is missing.
 
