@@ -13,10 +13,18 @@ CANDIDATE = "server { listen 80; }\n"
 
 
 class FakeContainer:
-    def __init__(self, *, auto_reload: str = "false", test_exit: int = 0, reload_exit: int = 0):
+    def __init__(
+        self,
+        *,
+        auto_reload: str = "false",
+        test_exit: int = 0,
+        reload_exit: int = 0,
+        test_output: bytes = b"test failed",
+    ):
         self.attrs = {"Config": {"Env": [f"SWAG_AUTORELOAD={auto_reload}"]}}
         self.test_exit = test_exit
         self.reload_exit = reload_exit
+        self.test_output = test_output
         self.commands: list[list[str]] = []
 
     def reload(self) -> None:
@@ -25,7 +33,7 @@ class FakeContainer:
     def exec_run(self, args: list[str], demux: bool = False) -> SimpleNamespace:
         self.commands.append(args)
         if args == ["nginx", "-t"]:
-            return SimpleNamespace(exit_code=self.test_exit, output=b"test failed")
+            return SimpleNamespace(exit_code=self.test_exit, output=self.test_output)
         return SimpleNamespace(exit_code=self.reload_exit, output=b"reload failed")
 
 
@@ -334,6 +342,9 @@ def test_docker_client_uses_bounded_timeout(monkeypatch) -> None:
 
 
 NEW_NAME = "new.subdomain.conf"
+MAY_STILL_BE_SERVED = (
+    "SWAG may still be serving it until it is reloaded. Reload or restart SWAG to be sure."
+)
 
 
 def setup_new(tmp_path: Path) -> Path:
@@ -342,10 +353,12 @@ def setup_new(tmp_path: Path) -> Path:
     return proxy_dir / NEW_NAME
 
 
-def activate_new(tmp_path: Path, path: Path, container: FakeContainer) -> dict:
+def activate_new(
+    tmp_path: Path, path: Path, container: FakeContainer, content: str = CANDIDATE
+) -> dict:
     return swag.activate(
         path.name,
-        CANDIDATE,
+        content,
         NEW_FILE,
         proxy_dir=path.parent,
         backup_dir=tmp_path / "backups",
@@ -439,6 +452,7 @@ def test_new_file_removed_when_validation_fails(tmp_path: Path) -> None:
     assert result["status"] == "validation_failed"
     assert "test failed" in result["message"]
     assert f"{NEW_NAME} was removed" in result["message"]
+    assert MAY_STILL_BE_SERVED not in result["message"]
     assert not path.exists()
     assert container.commands == [["nginx", "-t"]]
 
@@ -452,16 +466,21 @@ def test_new_file_removed_when_reload_fails(tmp_path: Path) -> None:
     assert result["status"] == "active_state_uncertain"
     assert f"{NEW_NAME} was removed" in result["message"]
     assert "restored" not in result["message"]
+    assert MAY_STILL_BE_SERVED in result["message"]
     assert not path.exists()
 
 
 @pytest.mark.parametrize("error", [swag.docker.errors.APIError("closed"), OSError("timeout")])
-def test_new_file_removed_when_docker_drops(tmp_path: Path, error: Exception) -> None:
+@pytest.mark.parametrize("step", ["test", "reload"])
+def test_new_file_removed_when_docker_drops(tmp_path: Path, error: Exception, step: str) -> None:
     path = setup_new(tmp_path)
     container = FakeContainer()
+    original = container.exec_run
 
     def exec_run(args: list[str], demux: bool = False) -> SimpleNamespace:
-        raise error
+        if step == "test" or args != ["nginx", "-t"]:
+            raise error
+        return original(args, demux)
 
     container.exec_run = exec_run
 
@@ -469,7 +488,102 @@ def test_new_file_removed_when_docker_drops(tmp_path: Path, error: Exception) ->
 
     assert result["status"] == "active_state_uncertain"
     assert f"{NEW_NAME} was removed" in result["message"]
+    assert (MAY_STILL_BE_SERVED in result["message"]) is (step == "reload")
     assert not path.exists()
+
+
+@pytest.mark.parametrize("cause", ["changed", "not removable"])
+def test_reload_advice_is_not_given_while_the_file_remains(
+    tmp_path: Path, monkeypatch, cause: str
+) -> None:
+    path = setup_new(tmp_path)
+    container = FakeContainer(reload_exit=1)
+    if cause == "changed":
+        during_test(container, lambda: path.write_text(ORIGINAL))
+    else:
+        refuse_unlink(monkeypatch)
+
+    result = activate_new(tmp_path, path, container)
+
+    # Reloading now would load the file, not stop SWAG from serving it.
+    assert MAY_STILL_BE_SERVED not in result["message"]
+    assert "a reload will load it" in result["message"]
+    assert path.exists()
+
+
+def conflict_warning(name: str) -> bytes:
+    return f'nginx: [warn] conflicting server name "{name}" on 0.0.0.0:443, ignored\n'.encode()
+
+
+@pytest.mark.parametrize("written", ["wiki.example.com", '"Wiki.example.com"', "other.* wiki.*"])
+def test_new_file_removed_when_nginx_reports_its_name_is_taken(
+    tmp_path: Path, written: str
+) -> None:
+    path = setup_new(tmp_path)
+    name = "wiki.*" if "*" in written else "wiki.example.com"
+    # Enough later output to push the warning out of a shortened message.
+    output = conflict_warning(name) * 2 + b"nginx: [warn] something else\n" * 500
+    container = FakeContainer(test_output=output)
+
+    result = activate_new(tmp_path, path, container, f"server {{ server_name {written}; }}\n")
+
+    assert result["status"] == "validation_failed"
+    assert f"Another loaded configuration already serves {name}." in result["message"]
+    assert f"{NEW_NAME} was removed" in result["message"]
+    assert "[warn]" not in result["message"]
+    assert not path.exists()
+    assert container.commands == [["nginx", "-t"]]
+
+
+def test_name_repeated_in_the_new_file_is_not_blamed_on_another(tmp_path: Path) -> None:
+    path = setup_new(tmp_path)
+    container = FakeContainer(test_output=conflict_warning("wiki.example.com"))
+
+    result = activate_new(
+        tmp_path, path, container, "server { server_name wiki.example.com;}\n" * 2
+    )
+
+    assert result["status"] == "validation_failed"
+    assert "This file names wiki.example.com more than once" in result["message"]
+    assert not path.exists()
+
+
+def test_new_file_ignores_conflicts_about_other_names(tmp_path: Path) -> None:
+    path = setup_new(tmp_path)
+    container = FakeContainer(test_output=conflict_warning("old.example.com"))
+    content = "server {\n    # server_name old.example.com;\n    server_name wiki.example.com;\n}\n"
+
+    result = activate_new(tmp_path, path, container, content)
+
+    assert result["status"] == "reload_requested"
+    assert path.exists()
+
+
+def test_existing_file_activation_ignores_name_conflicts(tmp_path: Path) -> None:
+    live, _, _, digest = setup_proxy(tmp_path)
+    container = FakeContainer(test_output=conflict_warning("wiki.example.com"))
+
+    result = swag.activate(
+        live.name,
+        "server { server_name wiki.example.com; }\n",
+        digest,
+        proxy_dir=live.parent,
+        backup_dir=tmp_path / "backups",
+        swag_name="swag",
+        client=FakeClient(container),
+    )
+
+    assert result["status"] == "reload_requested"
+
+
+def test_new_file_validation_message_stays_short(tmp_path: Path) -> None:
+    path = setup_new(tmp_path)
+    container = FakeContainer(test_exit=1, test_output=b"x" * 5000 + b"the end")
+
+    result = activate_new(tmp_path, path, container)
+
+    assert "the end" in result["message"]
+    assert len(result["message"]) < 3200
 
 
 def test_new_file_blocked_by_auto_reload(tmp_path: Path) -> None:

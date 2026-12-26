@@ -1,10 +1,10 @@
 """Fixed SWAG operations: activate a proxy file and report SWAG status.
 
 Every Docker call targets the configured SWAG (or Tailscale) container with a fixed
-command; request input never shapes a command or a filesystem path.
+command; request input never shapes a command. The path of an existing file comes from
+the folder's listing. A new file's name comes from the request, after validation.
 """
 
-import functools
 import json
 import logging
 import os
@@ -28,6 +28,7 @@ from backend.app.files import (
     read_proxy,
     valid_name,
 )
+from backend.app.proxyconf import server_names
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,12 @@ lock = threading.Lock()
 
 # Seconds docker-py waits for each Docker API call (its default is 60).
 DOCKER_TIMEOUT = 30
+
+# How much of a command's output, counted from its end, goes into a message.
+OUTPUT_TAIL = 3000
+
+# nginx only warns about a name it already has, and still exits 0.
+NAME_CONFLICT = re.compile(r'conflicting server name "([^"\n]*)" on ')
 
 
 def docker_client():
@@ -50,7 +57,7 @@ def _auto_reload(container) -> str:
     return matches[-1] if matches else "unknown"
 
 
-def _exec(container, args: list[str], *, tail_limit: int | None = 3000) -> tuple[int, str]:
+def _exec(container, args: list[str], *, tail_limit: int | None = OUTPUT_TAIL) -> tuple[int, str]:
     result = container.exec_run(args, demux=False)
     output = (
         result.output.decode("utf-8", "replace")
@@ -148,6 +155,7 @@ def _remove_if_unchanged(path: Path, written: bytes) -> tuple[bool, str]:
     try:
         if not _holds(path, written):
             return True, f"{path.name} was changed by someone else, so it was left in place."
+        # Nothing can compare and unlink in one step, so a change made since the check is lost.
         os.unlink(path)
     except FileNotFoundError:
         return True, f"The new file {path.name} is no longer there."
@@ -197,33 +205,61 @@ def _create_file(path: Path, content: bytes) -> dict | None:
     return None
 
 
+def _taken_names(candidate: bytes, output: str) -> str | None:
+    """Explain which of the new file's own names nginx reported as conflicting, if any."""
+    names = server_names(candidate.decode("utf-8"))
+    conflicts = {name.lower() for name in NAME_CONFLICT.findall(output)}
+    taken = sorted(conflicts.intersection(names))
+    if not taken:
+        return None
+    listed = ", ".join(taken)
+    if any(names.count(name) > 1 for name in taken):
+        return (
+            f"This file names {listed} more than once, "
+            "or another loaded configuration already serves it."
+        )
+    return f"Another loaded configuration already serves {listed}."
+
+
+def _after_reload_attempt(path: Path) -> str:
+    """Say what SWAG may be doing with a new file once a reload was at least attempted."""
+    if os.path.lexists(path):
+        return "SWAG may already be serving it, and a reload will load it."
+    return "SWAG may still be serving it until it is reloaded. Reload or restart SWAG to be sure."
+
+
 def _activate_new(container, path: Path, candidate: bytes) -> dict:
     """Create a proxy file and load it, removing it again if SWAG does not accept it."""
     if problem := _folder_preflight(path.parent):
         return {"status": "blocked", "message": problem}
     if failure := _create_file(path, candidate):
         return failure
-    remove = functools.partial(_remove_if_unchanged, path, candidate)
+    reload_attempted = False
     try:
-        failed, output = _test_and_reload(container)
+        # The whole output, so that a warning about a taken name is never cut off.
+        code, output = _exec(container, ["nginx", "-t"], tail_limit=None)
+        problem = output[-OUTPUT_TAIL:] if code != 0 else _taken_names(candidate, output)
+        if problem is None:
+            reload_attempted = True
+            code, _ = _exec(container, ["nginx", "-s", "reload"])
+            if code == 0:
+                return _reload_requested()
+        failure = "Reload failed."
     except (OSError, docker.errors.DockerException) as exc:
         logger.error("Activation failed: %s", type(exc).__name__)
-        _, note = remove()
+        problem, failure = None, "Activation failed."
+    known, note = _remove_if_unchanged(path, candidate)
+    if problem is not None:
         return {
-            "status": "active_state_uncertain",
-            "message": f"Activation failed. {note} Inspect SWAG before another apply.",
+            "status": "validation_failed" if known else "active_state_uncertain",
+            "message": f"{problem}\n{note}",
         }
-    if failed is None:
-        return _reload_requested()
-    known, note = remove()
-    if failed == "reload":
-        return {
-            "status": "active_state_uncertain",
-            "message": f"Reload failed. {note} Inspect SWAG before another apply.",
-        }
+    if reload_attempted:
+        # nginx may have loaded the file before the failure.
+        note = f"{note} {_after_reload_attempt(path)}"
     return {
-        "status": "validation_failed" if known else "active_state_uncertain",
-        "message": f"{output}\n{note}",
+        "status": "active_state_uncertain",
+        "message": f"{failure} {note} Inspect SWAG before another apply.",
     }
 
 
