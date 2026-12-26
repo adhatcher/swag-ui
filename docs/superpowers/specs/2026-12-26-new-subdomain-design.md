@@ -28,7 +28,7 @@ Give SWAG Control a subdomain and a Docker container, say whether it is public o
 ## What the user sees
 
 1. **New proxy** above the file list opens a form with three fields: the subdomain, the container (type a name or pick from the list), and access, **Private** or **Public**. Private is preselected. The resulting address is shown and changes with the access choice.
-2. The app checks the container and shows the route, the reason and the sample it chose. If there are several possible ports it asks for one here. Protocol, address and port can all be changed.
+2. The app checks the container and shows the route, the reason and the sample it chose. If there are several possible ports it asks for one here. The protocol can be changed, and so can the port when there is more than one. For a public service that cannot be reached, the address and port can be typed.
 
 For a **public** service:
 
@@ -42,11 +42,13 @@ For a **private** service, no proxy file or draft is created. The app shows numb
 3. Approve the server under the Service's **Service hosts**.
 4. Open `https://<subdomain>.<tailnet>`. The first visit can take a minute while the certificate is issued. If the service rejects the name, add it to that service's allowed hosts.
 
-It also says that the server must be a tagged device, and shows the command that undoes step 2.
+It also says that the server must be a tagged device, that step 2 needs Tailscale installed on the server itself, and that the name must not already be a Service on this server. It shows the command that undoes step 2.
+
+The form says that Private adds an address and does not change existing access. If SWAG already serves `<subdomain>.<domain>`, the result names the file and says that access stays as it is.
 
 ## Rules
 
-**Subdomain.** One DNS label; input is lowercased, and a pasted full address has the domain removed. The rest of this rule applies to public services. The file is `<subdomain>.subdomain.conf`, the form SWAG loads. Refuse it if that file exists, or if another loadable file already serves the hostname through its `server_name`, naming that file. For example, `wiki` is already served by `wikijs.subdomain.conf`.
+**Subdomain.** One DNS label; input is lowercased, and a pasted full address has the domain removed. The rest of this rule applies to public services. The file is `<subdomain>.subdomain.conf`, the form SWAG loads. Refuse it if that file exists, or if another loadable file already serves the hostname through its `server_name`, naming that file. For example, `wiki` is already served by `wikijs.subdomain.conf`. Quoted names count. A loadable file that cannot be read is named in a note, because it could not be checked. This check covers the proxy folder only; nginx covers the rest at activation.
 
 **Container.** Required, and must exist in Docker; otherwise the app says so and suggests names that are close. The name is compared ignoring case, and Docker's own spelling is written to the file. Stopped containers are allowed and marked. SWAG itself is refused. If Docker cannot be reached, the app says it could not check, rather than that the container is missing.
 
@@ -83,7 +85,8 @@ The existing checks still apply: auto reload must be `false` and the folder must
 - The file must still not exist. If it does, report a conflict and change nothing. Creation is exclusive, so a file added at the same moment is not overwritten.
 - There is no original to back up.
 - If `nginx -t` fails, remove the new file and report `validation_failed`. The draft is kept.
-- If the reload fails, or Docker stops answering, remove the new file and report `active_state_uncertain`.
+- If `nginx -t` passes but warns that one of the new file's own server names conflicts, remove the new file, do not reload, and report `validation_failed`, naming the host. nginx only warns about a duplicate name. Conflicts about other names are ignored.
+- If the reload fails, or Docker stops answering, remove the new file and report `active_state_uncertain`. Once a reload was attempted, also say that SWAG may still be serving the file until it is reloaded or restarted.
 
 ## Settings
 
@@ -95,7 +98,7 @@ All three are optional, so existing deployments still start. They are settings b
 
 ## Safety
 
-- Listing containers is a new read-only use of the Docker socket. The app returns names, state, image, networks and ports to signed-in users, and never environment variables.
+- Listing containers is a new read-only use of the Docker socket. The list returns each container's name, state and image to signed-in users; checking a container also returns its ports and the chosen route. The app never returns environment variables.
 - Docker commands stay fixed; user input never becomes part of one.
 - Samples are read-only and are read with the same size, symlink and encoding checks as proxy files. They are not listed or editable.
 - Values placed in the generated file are validated: hostname or IP, port 1 to 65535, `http` or `https`.
