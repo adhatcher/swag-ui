@@ -4,10 +4,14 @@ import asyncio
 import os
 import secrets
 import time
+from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
+import docker
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
@@ -17,7 +21,16 @@ from backend.app import swag
 from backend.app.ai import AIUnavailable, redact, suggest
 from backend.app.drafts import DraftStore
 from backend.app.files import InvalidProxyFile, list_proxies, read_proxy
+from backend.app.publish import (
+    ContainerNotFound,
+    PublishError,
+    PublishRequest,
+    list_containers,
+    plan,
+)
 from backend.app.settings import Settings
+
+DOCKER_UNAVAILABLE = "Could not check Docker. Is the socket available?"
 
 
 class HostCheckMiddleware(TrustedHostMiddleware):
@@ -56,6 +69,33 @@ class PreviewBody(BaseModel):
     question: str = Field(max_length=2_000)
 
 
+class PublishBody(BaseModel):
+    """Size limits only; ``plan`` checks what the values mean."""
+
+    subdomain: str = Field(max_length=253)  # a full address may be pasted
+    container: str = Field(max_length=255)
+    access: str = Field(max_length=16)
+    port: int | None = None
+    protocol: str | None = Field(default=None, max_length=16)
+    address: str | None = Field(default=None, max_length=253)
+
+
+def _invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Name each bad field and its problem, never the value: it may be a password."""
+    problems = []
+    for error in exc.errors():
+        # The location starts with "body"; a number in it is a position, not a field.
+        field = ".".join(part for part in error["loc"][1:] if isinstance(part, str))
+        problems.append(f"{field or 'body'}: {error['msg']}")
+    return JSONResponse({"detail": "; ".join(problems)}, status_code=422)
+
+
+def _with_docker[Result](work: Callable[..., Result]) -> Result:
+    """Run ``work`` with a Docker client of its own, and close the client afterwards."""
+    with closing(swag.docker_client()) as client:
+        return work(client)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.validate()
@@ -77,6 +117,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         https_only=settings.cookie_secure,
         max_age=8 * 60 * 60,
     )
+    app.add_exception_handler(RequestValidationError, _invalid_request)
     store = DraftStore(settings.data_dir / "swag-ui.sqlite3")
     attempts: dict[str, list[float]] = {}
 
@@ -143,6 +184,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "tailscale": status.get("tailscale", {"state": "unavailable"}),
             "swag": status.get("swag", {"state": "unavailable", "auto_reload": "unknown"}),
         }
+
+    @app.get("/api/containers", dependencies=[Depends(require_auth)])
+    async def containers() -> dict:
+        try:
+            found = await asyncio.to_thread(
+                _with_docker,
+                lambda client: list_containers(client, settings.swag_container_name),
+            )
+        except (docker.errors.DockerException, OSError) as exc:
+            raise HTTPException(503, DOCKER_UNAVAILABLE) from exc
+        return {"containers": found, "domain": settings.domain, "tailnet": settings.tailnet}
+
+    @app.post("/api/publish/plan", dependencies=[Depends(require_csrf)])
+    async def publish_plan(body: PublishBody) -> dict:
+        request = PublishRequest(**body.model_dump())
+        try:
+            return await asyncio.to_thread(
+                _with_docker,
+                lambda client: plan(request, settings=settings, client=client),
+            )
+        except ContainerNotFound as exc:
+            detail = f"{exc}."
+            if exc.suggestions:
+                detail += f" Did you mean: {', '.join(exc.suggestions)}?"
+            raise HTTPException(404, detail) from exc
+        except PublishError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except docker.errors.NotFound as exc:
+            # plan reports the user's container as ContainerNotFound, so this one is SWAG.
+            # It is a DockerException too, so it has to be caught first.
+            raise HTTPException(
+                503,
+                f"Could not find the SWAG container, {settings.swag_container_name}. "
+                "Set SWAG_CONTAINER_NAME to its name.",
+            ) from exc
+        except (docker.errors.DockerException, OSError) as exc:
+            raise HTTPException(503, DOCKER_UNAVAILABLE) from exc
 
     @app.get("/api/proxies/{name}", dependencies=[Depends(require_auth)])
     def proxy(name: str) -> dict:

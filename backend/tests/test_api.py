@@ -1,15 +1,20 @@
+import json
 import os
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import docker
 import pytest
+import requests
 from fastapi.testclient import TestClient
 
 from backend.app.main import create_app
 from backend.app.settings import Settings
+from backend.tests.test_publish import FakeClient, binding, inspect
 
 ORIGINAL = "server { listen 443; }\n"
+JSON_TYPE = {"Content-Type": "application/json"}
 
 
 def make_settings(tmp_path: Path, **overrides) -> Settings:
@@ -270,3 +275,273 @@ def test_new_draft_rejects_unsafe_name(tmp_path: Path) -> None:
         draft = post_new_draft(client, headers, "../x.subdomain.conf")
 
     assert draft.status_code == 404
+
+
+class FakeSwag:
+    """A SWAG container that accepts every configuration and reports what it loaded."""
+
+    def __init__(self, attrs: dict, proxy_dir: Path):
+        self.attrs = attrs | {"Config": {"Env": ["SWAG_AUTORELOAD=false"]}}
+        self.proxy_dir = proxy_dir
+
+    def reload(self) -> None:
+        pass
+
+    def exec_run(self, args: list[str], demux: bool = False) -> SimpleNamespace:
+        loaded = "".join(
+            f"# configuration file /config/nginx/proxy-confs/{path.name}:\n"
+            for path in self.proxy_dir.glob("*.conf")
+        )
+        return SimpleNamespace(exit_code=0, output=loaded.encode() if args[-1] == "-T" else b"")
+
+
+class ApiDocker(FakeClient):
+    """The fake Docker client, plus closing and an optionally working SWAG."""
+
+    def __init__(self, *containers: dict, proxy_dir: Path | None = None):
+        super().__init__(*containers)
+        self.proxy_dir = proxy_dir
+        self.opened = self.closed = 0
+
+    def get(self, name: str):
+        found = super().get(name)
+        if name == "swag" and self.proxy_dir:
+            return FakeSwag(found.attrs, self.proxy_dir)
+        return found
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def use_docker(monkeypatch, client: ApiDocker) -> ApiDocker:
+    def connect() -> ApiDocker:
+        client.opened += 1
+        return client
+
+    monkeypatch.setattr("backend.app.swag.docker_client", connect)
+    return client
+
+
+def wiki(**options) -> dict:
+    return inspect("wiki", bindings={"3000/tcp": [binding("8300")]}, **options)
+
+
+def plan_body(**overrides) -> dict:
+    return {"subdomain": "docs", "container": "wiki", "access": "public"} | overrides
+
+
+@pytest.fixture
+def publishing(tmp_path: Path):
+    """A signed-in client and its CSRF headers, with publishing fully configured."""
+    make_proxy(tmp_path)
+    settings = make_settings(
+        tmp_path, domain="example.com", server_address="192.168.1.10", tailnet="tail1234.ts.net"
+    )
+    with TestClient(create_app(settings)) as client:
+        yield client, login(client, settings)
+
+
+def test_publish_routes_need_sign_in(tmp_path: Path, monkeypatch) -> None:
+    make_proxy(tmp_path)
+    docker_fake = use_docker(monkeypatch, ApiDocker(wiki()))
+    with TestClient(create_app(make_settings(tmp_path))) as client:
+        assert client.get("/api/containers").status_code == 401
+        assert client.post("/api/publish/plan", json=plan_body()).status_code == 401
+    assert docker_fake.opened == 0
+
+
+def test_publish_plan_needs_csrf(publishing, monkeypatch) -> None:
+    client, _headers = publishing
+    docker_fake = use_docker(monkeypatch, ApiDocker(wiki()))
+
+    response = client.post("/api/publish/plan", json=plan_body())
+
+    assert response.status_code == 403
+    assert docker_fake.opened == 0
+
+
+def test_containers_are_listed_with_the_publishing_settings(publishing, monkeypatch) -> None:
+    client, _headers = publishing
+    docker_fake = use_docker(monkeypatch, ApiDocker(wiki()))
+
+    response = client.get("/api/containers")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "containers": [{"name": "wiki", "state": "running", "image": "example/app:latest"}],
+        "domain": "example.com",
+        "tailnet": "tail1234.ts.net",
+    }
+    assert (docker_fake.opened, docker_fake.closed) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        docker.errors.DockerException("no socket"),
+        docker.errors.APIError("server error"),
+        requests.exceptions.ReadTimeout("timed out"),
+        PermissionError("denied"),
+    ],
+)
+@pytest.mark.parametrize("stage", ["connect", "call"])
+def test_docker_failure_is_503_not_missing(publishing, monkeypatch, error, stage) -> None:
+    client, headers = publishing
+
+    def fail(*args, **kwargs):
+        raise error
+
+    if stage == "connect":
+        monkeypatch.setattr("backend.app.swag.docker_client", fail)
+    else:
+        docker_fake = use_docker(monkeypatch, ApiDocker(wiki()))
+        docker_fake.api.containers = fail
+
+    listing = client.get("/api/containers")
+    planned = client.post("/api/publish/plan", json=plan_body(), headers=headers)
+
+    for response in (listing, planned):
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Could not check Docker. Is the socket available?"}
+    if stage == "call":
+        assert docker_fake.closed == docker_fake.opened == 2
+
+
+def test_missing_swag_container_is_503_naming_the_setting(publishing, monkeypatch) -> None:
+    client, headers = publishing
+    docker_fake = use_docker(monkeypatch, ApiDocker(wiki()))
+    del docker_fake.by_name["swag"]
+
+    response = client.post("/api/publish/plan", json=plan_body(), headers=headers)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Could not find the SWAG container, swag. Set SWAG_CONTAINER_NAME to its name."
+    }
+
+
+@pytest.mark.parametrize(
+    ("wanted", "detail"),
+    [
+        ("wik", "No container is named wik. Did you mean: wiki?"),
+        ("zzzz", "No container is named zzzz."),
+    ],
+)
+def test_missing_container_is_404(publishing, monkeypatch, wanted, detail) -> None:
+    client, headers = publishing
+    use_docker(monkeypatch, ApiDocker(wiki()))
+
+    response = client.post("/api/publish/plan", json=plan_body(container=wanted), headers=headers)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": detail}
+
+
+def test_missing_container_suggests_at_most_five(publishing, monkeypatch) -> None:
+    client, headers = publishing
+    use_docker(monkeypatch, ApiDocker(*(inspect(f"app{number}") for number in range(8))))
+
+    response = client.post("/api/publish/plan", json=plan_body(container="app"), headers=headers)
+
+    suggested = response.json()["detail"].partition("Did you mean: ")[2]
+    assert len(suggested.removesuffix("?").split(", ")) == 5
+
+
+def test_publish_error_is_409_with_its_text(publishing, monkeypatch) -> None:
+    client, headers = publishing
+    use_docker(monkeypatch, ApiDocker(wiki()))
+
+    response = client.post("/api/publish/plan", json=plan_body(subdomain="one"), headers=headers)
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "one.subdomain.conf already exists."}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "field"),
+    [
+        ({"subdomain": None}, "subdomain"),
+        ({"subdomain": "s" * 254}, "subdomain"),
+        ({"container": "c" * 256}, "container"),
+        ({"access": "a" * 17}, "access"),
+        ({"port": "hunter2"}, "port"),
+        ({"protocol": "p" * 17}, "protocol"),
+        ({"address": "h" * 254}, "address"),
+        ({"address": "hunter2\ud800"}, "address"),
+    ],
+)
+def test_invalid_input_is_422_naming_the_field(publishing, monkeypatch, overrides, field) -> None:
+    client, headers = publishing
+    docker_fake = use_docker(monkeypatch, ApiDocker(wiki()))
+    body = json.dumps(plan_body(**overrides))
+
+    response = client.post("/api/publish/plan", content=body, headers=headers | JSON_TYPE)
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail.startswith(f"{field}: ")
+    assert str(overrides[field]) not in detail
+    assert "hunter2" not in response.text
+    assert docker_fake.opened == 0
+
+
+@pytest.mark.parametrize(
+    ("body", "start"),
+    [
+        ('{"password": ["hunter2"]}', "password: "),
+        ('{"passwrd": "hunter2"}', "password: "),
+        ('["hunter2"]', "body: "),
+        ('{"password": "hunter2"', "body: "),
+    ],
+)
+def test_invalid_login_is_422_without_the_password(tmp_path: Path, body: str, start: str) -> None:
+    with TestClient(create_app(make_settings(tmp_path))) as client:
+        token = client.get("/api/session").json()["csrf_token"]
+
+        response = client.post(
+            "/api/login", content=body, headers={"X-CSRF-Token": token} | JSON_TYPE
+        )
+
+    assert response.status_code == 422
+    assert list(response.json()) == ["detail"]
+    assert response.json()["detail"].startswith(start)
+    assert "hunter2" not in response.text
+
+
+def test_public_flow_end_to_end(publishing, tmp_path: Path, monkeypatch) -> None:
+    client, headers = publishing
+    proxy_dir = tmp_path / "proxy-confs"
+    use_docker(monkeypatch, ApiDocker(wiki(), proxy_dir=proxy_dir))
+
+    planned = client.post("/api/publish/plan", json=plan_body(), headers=headers)
+    assert planned.status_code == 200
+    plan = planned.json()
+    assert plan["status"] == "ready"
+    assert not (proxy_dir / plan["name"]).exists()
+
+    body = {"name": plan["name"], "content": plan["content"], "base_hash": ""}
+    draft = client.post("/api/drafts", json=body, headers=headers)
+    assert draft.status_code == 200
+    applied = client.post(f"/api/drafts/{draft.json()['id']}/apply", json={}, headers=headers)
+    overview = client.get("/api/overview")
+
+    assert applied.json()["status"] == "reload_requested"
+    assert (proxy_dir / "docs.subdomain.conf").read_text() == plan["content"]
+    assert {"name": "docs.subdomain.conf", "active": True} in overview.json()["proxies"]
+
+
+def test_no_environment_in_responses(publishing, monkeypatch) -> None:
+    client, headers = publishing
+    container = wiki()
+    container["Config"]["Env"] = ["SECRET=hunter2"]
+    use_docker(monkeypatch, ApiDocker(container))
+
+    responses = [client.get("/api/containers")] + [
+        client.post("/api/publish/plan", json=plan_body(access=access), headers=headers)
+        for access in ("public", "private")
+    ]
+
+    for response in responses:
+        assert response.status_code == 200
+        assert "hunter2" not in response.text
+        assert "SECRET" not in response.text
