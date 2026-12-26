@@ -103,6 +103,10 @@ function PrivateSteps({ service, url, command, undo }: {
         <li>
           On the server, run:
           <CopyText name="command" text={command} />
+          <p>
+            This needs Tailscale installed on the server itself. Use a name that is not already a
+            Service on this server.
+          </p>
         </li>
         <li>Approve the server under the Service’s <strong>Service hosts</strong>.</li>
         <li>
@@ -267,7 +271,7 @@ export function NewProxy({ csrf, onContinue, onClose }: {
               checked={inputs.access === 'private'}
               onChange={() => editService({ access: 'private' })}
             />
-            <span><strong>Private</strong>Only your Tailscale network can open it.</span>
+            <span><strong>Private</strong>Adds an address that only your Tailscale network can open. Existing access does not change.</span>
           </label>
           <label className="access-choice">
             <input
