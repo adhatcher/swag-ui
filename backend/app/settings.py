@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .proxyconf import is_address, is_hostname
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -20,6 +22,9 @@ class Settings:
     litellm_url: str | None
     litellm_key: str | None
     litellm_model: str | None
+    domain: str | None = None
+    server_address: str | None = None
+    tailnet: str | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -42,6 +47,9 @@ class Settings:
             litellm_url=os.getenv("LITELLM_BASE_URL") or None,
             litellm_key=os.getenv("LITELLM_API_KEY") or None,
             litellm_model=os.getenv("LITELLM_MODEL") or None,
+            domain=os.getenv("SWAG_UI_DOMAIN") or None,
+            server_address=os.getenv("SWAG_UI_SERVER_ADDRESS") or None,
+            tailnet=os.getenv("SWAG_UI_TAILNET") or None,
         )
 
     def validate(self) -> None:
@@ -51,3 +59,9 @@ class Settings:
             raise ValueError("SWAG_UI_SESSION_SECRET must be at least 32 characters")
         if not self.allowed_hosts:
             raise ValueError("SWAG_UI_ALLOWED_HOSTS must contain at least one host")
+        if self.domain and not is_hostname(self.domain):
+            raise ValueError("SWAG_UI_DOMAIN must be a hostname")
+        if self.tailnet and not is_hostname(self.tailnet):
+            raise ValueError("SWAG_UI_TAILNET must be a hostname")
+        if self.server_address and not is_address(self.server_address):
+            raise ValueError("SWAG_UI_SERVER_ADDRESS must be a hostname or IP address")

@@ -1,31 +1,65 @@
 # SWAG Control
 
-SWAG Control is a private web interface for reviewing and editing [LinuxServer SWAG](https://docs.linuxserver.io/images/docker-swag/) proxy configuration on Unraid. Edits are saved as drafts, reviewed as diffs, then validated by SWAG's own `nginx -t` before a reload is requested.
+SWAG Control is a private web interface for reviewing and editing [LinuxServer SWAG](https://docs.linuxserver.io/images/docker-swag/) proxy configuration on Unraid. Edits are saved as drafts, reviewed as diffs, then validated by SWAG's own `nginx -t` before a reload is requested. It can also help you [publish a new subdomain](#publishing-a-new-subdomain) for a container.
 
 ## What it manages
 
 - Lists direct `.conf` files in SWAG's `nginx/proxy-confs` directory. A file is shown as **active** when SWAG's `nginx -T` output lists it as loaded, **inactive** when it does not, and **unknown** when Docker or SWAG is unavailable; the `.conf` extension alone is not proof that a file is loaded.
 - Reads and edits a selected proxy file with revision conflict detection and persistent drafts.
-- Activates a draft by writing the file and running SWAG's own `nginx -t` and reload. Validation failures restore the original file without requesting a reload.
+- Activates a draft by writing the file and running SWAG's own `nginx -t` and reload. Validation failures restore the original file, or remove a new one, without requesting a reload.
+- Writes the SWAG proxy file for a new public service, or the Tailscale steps for a private one, from a subdomain and a container name.
 - Shows SWAG state, the `SWAG_AUTORELOAD` setting, certificate names and expiry dates, and optional Tailscale container status.
 - Sends a user-approved, redacted excerpt to an optional LiteLLM gateway and displays advice. AI output does not write files.
 
-DNS credentials, private keys, certificate contents, sample proxy files, site configuration, and Unraid's Docker template are outside the editor's allowlist. Certificate and Tailscale settings are currently read-only.
+DNS credentials, private keys, certificate contents, sample proxy files, site configuration, and Unraid's Docker template are outside the editor's allowlist. **New proxy** reads SWAG's `.subdomain.conf.sample` files, but does not list or edit them. Certificate and Tailscale settings are currently read-only.
 
 ## Architecture and access
 
-SWAG Control is one container. It runs as SWAG's `PUID:PGID` so it can replace SWAG's files; on Unraid that is normally `99:100` (`nobody:users`), the default used throughout this guide. It mounts SWAG's `nginx/proxy-confs` folder **read-write**, the same folder SWAG itself uses, plus SWAG's Let's Encrypt folder read-only for certificate dates. It also has the Docker socket, so it can run fixed `nginx -t`, `nginx -s reload` and `nginx -T` commands in the configured SWAG container and read its settings. Drafts, the audit log and pre-activation backups live in `/data`.
+SWAG Control is one container. It runs as SWAG's `PUID:PGID` so it can replace SWAG's files; on Unraid that is normally `99:100` (`nobody:users`), the default used throughout this guide. It mounts SWAG's `nginx/proxy-confs` folder **read-write**, the same folder SWAG itself uses, plus SWAG's Let's Encrypt folder read-only for certificate dates. It also has the Docker socket, so it can run fixed `nginx -t`, `nginx -s reload` and `nginx -T` commands in the configured SWAG container, read its settings, and list and inspect containers for **New proxy**. Drafts, the audit log and pre-activation backups live in `/data`.
 
 **Docker socket access is root on the host.** Anyone who takes over this app can control every container on the Unraid server. Its password, CSRF checks and login rate limit are the only things in the way, so use a long random password, keep the UI on your LAN or tailnet, and deploy it only on a trusted host.
 
+**New proxy** only reads from Docker and the proxy folder until you save and activate a draft:
+
+- It shows signed-in users the name, state and image of every container except SWAG.
+- **Check** inspects the chosen container for its networks and ports. For a public service it can also inspect SWAG, to see whether they share a network.
+- It never returns or logs a container's environment variables. What you type is never made part of a Docker command.
+- It reads the sample that matches the container or image name. When `SWAG_UI_DOMAIN` is set it also reads the `.subdomain.conf` and `.subfolder.conf` files, to refuse a public hostname that is already served, or to tell you when a private service's name is also served through SWAG.
+
 The app has a local admin password, signed session cookies, CSRF checks, and a login rate limit. Serve it over HTTPS on a private network such as Tailscale. The default Compose port binds to `127.0.0.1`, so it is not reachable from other machines until you deliberately choose a private bind address or trusted HTTPS proxy. Never expose the admin UI directly to the public internet.
+
+## Publishing a new subdomain
+
+Click **New proxy** above the file list. You decide three things:
+
+- the **subdomain**, one DNS label such as `wiki`;
+- the **container** to publish;
+- **Private** or **Public**. Private is preselected. Docker cannot tell the app which one a service should be.
+
+Click **Check**. The app looks at the container and shows the address, port and protocol it chose, why, and which SWAG sample it used. When it cannot pick a port, it asks you. You can change the protocol, and the port when there is more than one. For a public service that cannot be reached, you can also type the address and port.
+
+**Public** (needs `SWAG_UI_DOMAIN`): click **Continue to editor** to open the generated `<subdomain>.subdomain.conf` as an unsaved new file. Read it, save the draft, review the diff and activate. The file comes from SWAG's sample for the app when there is a usable one, otherwise from a standard layout. The app refuses a name that already has a file or is already served by another file in the `proxy-confs` folder, and names any file there it could not check. Configuration outside that folder is not checked at this point; at activation, nginx reports a hostname that is listed twice, and the app then removes the new file without reloading. Nginx does not report a wildcard or regex name elsewhere that also matches, so check for those yourself. The activation dialog for a new file reminds you that it may be open to the internet.
+
+A public service has **no access restriction** added by this app. Anyone on the internet may be able to reach it, so give it its own login before you activate. The app does not create DNS records or certificates; yours must already cover the new name.
+
+**Private**: the app changes nothing, and existing access does not change: a service that SWAG already serves stays as public or private as it is now. The app creates no file or draft and runs no Tailscale command. It shows steps for you to follow: define the Service in Tailscale's admin console, run the shown `tailscale serve` command on the server, approve the server as a service host, then open the address. It also shows the command that undoes the `tailscale serve` step. Tailscale must be installed on the server itself, not only in a container, and the server must be a tagged device. Use a name that is not already a Service on this server. The container needs a published port or host networking.
+
+Do not publish SWAG Control itself: it controls Docker on the server.
+
+Three optional settings tell the app about your network. Leave any of them empty to leave it unset.
+
+| Setting | Example | Used for | Without it |
+| --- | --- | --- | --- |
+| `SWAG_UI_DOMAIN` | `example.com` | The public hostname, `<subdomain>.<domain>` | **Public** cannot be chosen |
+| `SWAG_UI_SERVER_ADDRESS` | `192.168.1.10` | How SWAG reaches a published port or a host-networked container | Public services are routed automatically when the container shares a network with SWAG, or publishes its port on one specific address that is not loopback. Type the address and port when the port is published on all interfaces or the container uses host networking |
+| `SWAG_UI_TAILNET` | `tail1234.ts.net` | The address in the private steps | The steps show `<your tailnet>` in its place |
 
 ## Unraid deployment
 
 1. Confirm the **host** path mapped to `/config` in the SWAG container. Set `SWAG_CONFIG_PATH` to that path. `/mnt/user/appdata/swag` in `.env.example` is only an example; a network mount of the share on another machine is not the Unraid host path.
 2. In SWAG's Unraid Docker template, set `SWAG_AUTORELOAD=false` explicitly and recreate the SWAG container. The app checks this setting **before every activation** and blocks activation if it is true or unknown. Draft editing still works when activation is blocked. SWAG's [auto reload setting](https://docs.linuxserver.io/images/docker-swag/) can otherwise load a changed file before validation completes.
 3. Copy `.env.example` to `.env`. Set a random admin password of at least 16 characters and a random session secret of at least 32 characters. Set `SWAG_UI_ALLOWED_HOSTS` to the hostname you will use, and keep `SWAG_UI_COOKIE_SECURE=true` for HTTPS access. Set `DOCKER_GID` to the output of `stat -c %g /var/run/docker.sock`. If SWAG's template uses a `PUID`/`PGID` other than `99`/`100`, set `SWAG_UI_PUID` and `SWAG_UI_PGID` to match. Do not commit `.env`.
-4. Set `SWAG_CONTAINER_NAME` to the exact Docker container name. If Tailscale runs in a container with the CLI, optionally set `TAILSCALE_CONTAINER_NAME`; host-installed Tailscale currently reports `unconfigured`.
+4. Set `SWAG_CONTAINER_NAME` to the exact Docker container name. If Tailscale runs in a container with the CLI, optionally set `TAILSCALE_CONTAINER_NAME`; host-installed Tailscale currently reports `unconfigured`. To use **New proxy**, optionally set `SWAG_UI_DOMAIN`, `SWAG_UI_SERVER_ADDRESS` and `SWAG_UI_TAILNET`; see [Publishing a new subdomain](#publishing-a-new-subdomain).
 5. To use AI advice, set `LITELLM_BASE_URL` to the gateway's OpenAI-compatible `/v1` base URL, plus `LITELLM_MODEL` and, if required, `LITELLM_API_KEY`. The container needs network reachability to that gateway. Selected text may contain private hostnames; review the redacted preview before sending.
 6. Build and start the service with `docker compose --env-file .env up -d --build`. Map the host port to a private interface or place the app behind a trusted HTTPS reverse proxy. Avoid making this management interface depend on the SWAG instance it controls for emergency access.
 7. Before enabling activation against production, test with a disposable SWAG container using the same image and representative proxy files. Confirm valid, invalid, and conflicting edits, and inspect the retained backup and SWAG logs.
@@ -78,6 +112,7 @@ Run every command in this guide on the Unraid server, in its web terminal (the `
    - `SWAG_UI_ALLOWED_HOSTS` lists every hostname or IP you will type in the browser, without the port.
    - `SWAG_UI_COOKIE_SECURE=false` is only for plain HTTP on a private network. Set it to `true` when the UI is served over HTTPS.
    - Optionally add `TAILSCALE_CONTAINER_NAME` and the `LITELLM_*` values from `.env.example`.
+   - To use **New proxy**, optionally add `SWAG_UI_DOMAIN`, `SWAG_UI_SERVER_ADDRESS` and `SWAG_UI_TAILNET`; see [Publishing a new subdomain](#publishing-a-new-subdomain).
 7. Build and start the container:
 
    ```sh
@@ -121,6 +156,9 @@ Use this instead of Compose if you prefer to manage the container from the Docke
    | Variable `SWAG_UI_COOKIE_SECURE` | `false` for plain HTTP on a private network, `true` behind HTTPS |
    | Variable `SWAG_CONTAINER_NAME` | SWAG's container name, for example `swag` |
    | Variable `TAILSCALE_CONTAINER_NAME` | Optional. A Tailscale container with the CLI |
+   | Variable `SWAG_UI_DOMAIN` | Optional. Your domain, for example `example.com`. Needed to publish a public service |
+   | Variable `SWAG_UI_SERVER_ADDRESS` | Optional. The server's LAN address, for example `192.168.1.10`, so SWAG can reach published ports and host networking |
+   | Variable `SWAG_UI_TAILNET` | Optional. Your tailnet name, for example `tail1234.ts.net`, shown in private steps |
    | Variable `LITELLM_BASE_URL`, `LITELLM_MODEL`, `LITELLM_API_KEY` | Optional, for AI advice |
    | Path `/swag/proxy-confs` | `/mnt/user/appdata/swag/nginx/proxy-confs`, read/write |
    | Path `/swag/letsencrypt` | `/mnt/user/appdata/swag/etc/letsencrypt`, read only |
@@ -163,6 +201,13 @@ Earlier versions ran a separate `swag-ui-helper` container that shared a socket 
 | `Bind for ... failed: port is already allocated` | Another container already uses the port, often a leftover template container. Remove it or change `SWAG_UI_PORT`. |
 | A certificate shows expiry **Unknown** | The container user cannot read that certificate under SWAG's `etc/letsencrypt`. Check with `ls -ln /mnt/user/appdata/swag/etc/letsencrypt/live /mnt/user/appdata/swag/etc/letsencrypt/archive`; the files must be readable by SWAG's `PUID:PGID`. |
 | No proxy files listed | `SWAG_CONFIG_PATH` (or the template's `/swag/proxy-confs` path) does not point at the folder containing the proxy files, or they are not readable by 99:100. |
+| New proxy says `Could not read the proxy folder` | The app cannot list `/swag/proxy-confs`. Check that the folder is mapped and that the container user (99:100 by default) can read it, with `ls -ld` on the host folder. |
+| New proxy says `SWAG shares no network with this container and no port is published` | Put the container and SWAG on the same user-defined Docker network, or publish a port in the container's template. Docker's default `bridge` network does not count. |
+| New proxy says `Tailscale needs a published port` | Private services do not go through SWAG, so sharing a network with it does not help. Publish a port in the container's template. |
+| New proxy says `This container uses another container's network` | Common with VPN containers. The app does not guess the route. For a public service, type the address and port SWAG should use. For a private one, run `tailscale serve` yourself with the port published by the container that owns the network. |
+| New proxy says `The port is published only on 127.0.0.1 or another loopback address` | SWAG is a separate container and cannot reach the server's loopback. Publish the port on the server's address, or put the container on a network with SWAG. A private service works with a loopback port. |
+| The new address loads, but the service rejects the host name | Some apps only answer to names they know. Add the new hostname to that service's allowed hosts. |
+| `tailscale serve` says `service hosts must be tagged nodes` | Tag the server in Tailscale's admin console. Tagging replaces the device's user identity with the tag, so check your access rules first. |
 
 Ports and volumes:
 
@@ -170,13 +215,15 @@ Ports and volumes:
 | --- | --- | --- |
 | `swag-ui` | Host `${SWAG_UI_BIND_ADDRESS}:${SWAG_UI_PORT}` to container `8080` | `app_data` at `/data` for drafts, audit and backups; proxy directory read-write; Let's Encrypt metadata read-only; Docker socket |
 
-`/data/backups` keeps a copy of the original file for each activation. Docker logs show service health and errors, without logging credentials or draft contents. The image has an HTTP health check on `/healthz`.
+`/data/backups` keeps a copy of the original file for each activation that changes an existing file. Docker logs show service health and errors, without logging credentials or draft contents. The image has an HTTP health check on `/healthz`.
 
 ## Activation and recovery
 
 Activation checks the current file hash, checks that the container can replace the file, backs up the original to `/data/backups` outside SWAG's watched tree, atomically replaces the file, runs `nginx -t`, then asks Nginx to reload. A failed syntax test restores the file without a reload. A failed reload restores the file and reports **active state uncertain** because the running configuration cannot be inferred from a failed signal alone. A successful reload command is reported as **reload requested**, not as proof that every route works. Apply runs to completion within the request. Each Docker call gives up after 30 seconds without a reply, and an apply makes up to nine, so a stuck SWAG can hold the request for about four and a half minutes before it reports **blocked** or **active state uncertain**. If you put a reverse proxy in front of the UI, give it a read timeout of at least 300 seconds; a shorter one shows an error while the apply may still finish, so reload the overview and check the file before applying again.
 
-If active state is uncertain, stop applying drafts. Inspect the SWAG container logs and running routes, compare the current file with the backup in `/data/backups`, restore the original if needed, run `nginx -t` in SWAG, and manually reload or restart only after the original configuration is known good. External edits or manual reloads are outside the app's lock; the hash check detects a changed file before activation but cannot prevent another administrator from acting simultaneously.
+A new file has no original, so there is no backup. The app creates it only if nothing has that name; otherwise it reports **conflict** and leaves the existing file alone. If `nginx -t` fails, or passes but warns that another loaded configuration already serves one of the new file's hostnames, the app **removes** the new file, does not reload, and reports **validation failed**. If the reload fails or Docker stops answering, it also removes the file and reports **active state uncertain**. Once a reload has been attempted, SWAG may already have loaded the file and **may still be serving it** after it is removed. Reload or restart SWAG to be sure it is not. The app leaves the file in place if someone else changed it in the meantime, and tells you if it could not remove it.
+
+If active state is uncertain, stop applying drafts. Inspect the SWAG container logs and running routes, compare the current file with the backup in `/data/backups`, restore the original if needed (for a new file, delete it if it is still there and you do not want it), run `nginx -t` in SWAG, and manually reload or restart only after the original configuration is known good. For a new file, do that even if the app already removed it, because SWAG may still be serving it. External edits or manual reloads are outside the app's lock; the hash check detects a changed file before activation but cannot prevent another administrator from acting simultaneously.
 
 ## Development and PR checks
 
